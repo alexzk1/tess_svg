@@ -6,13 +6,14 @@
 #include <boost/filesystem/path.hpp>
 #include <boost/program_options.hpp> //NOLINT
 #include <boost/program_options/detail/parsers.hpp>
-#include <boost/program_options/errors.hpp>
 #include <boost/program_options/options_description.hpp>
 #include <boost/program_options/value_semantic.hpp>
 #include <boost/program_options/variables_map.hpp>
 
 #include <cstddef>
 #include <exception>
+#include <filesystem>
+#include <format>
 #include <fstream>
 #include <functional>
 #include <iostream>
@@ -24,7 +25,7 @@
 extern float BEIZER_FLATNESS;
 extern std::size_t ELLIPSE_POINTS;
 
-int main(const int ac, const char **av)
+int main(const int ac, const char *const *av)
 {
     try
     {
@@ -161,14 +162,12 @@ int main(const int ac, const char **av)
             return 1;
         }
     }
-    catch (const boost::program_options::error &e)
-    {
-        std::cerr << "Error: " << e.what() << std::endl;
-        return 1;
-    }
     catch (const std::exception &e)
     {
-        std::cerr << "Unhandled exception: " << e.what() << std::endl;
+        const std::string name = ac > 0 && av[0] && av[0][0]
+                                   ? std::filesystem::path(av[0]).filename().string()
+                                   : PROJ_NAME;
+        std::cerr << std::format("Error in {}: {}", name, e.what()) << std::endl;
         return 1;
     }
     return 0;

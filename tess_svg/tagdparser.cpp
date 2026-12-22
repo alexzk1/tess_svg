@@ -535,13 +535,15 @@ Loops TagDParser::split(const std::string &src, const GlVertex::trans_matrix_t &
     return result;
 }
 
+namespace {
 // Token access for error messages: an out-of-bounds index must not throw again while building
 // the exception text (the original tess_svg message construction re-ran src.at() inside the
 // catch handler and leaked a raw std::out_of_range instead of the intended runtime_error).
-static std::string safeToken(const std::vector<std::string> &src, std::size_t index)
+std::string safeToken(const std::vector<std::string> &src, std::size_t index)
 {
     return index < src.size() ? src[index] : "<missing>";
 }
+} // namespace
 
 GlVertex TagDParser::getXY(std::vector<std::string> &src, size_t &index)
 {

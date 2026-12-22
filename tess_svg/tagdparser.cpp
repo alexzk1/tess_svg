@@ -535,6 +535,14 @@ Loops TagDParser::split(const std::string &src, const GlVertex::trans_matrix_t &
     return result;
 }
 
+// Token access for error messages: an out-of-bounds index must not throw again while building
+// the exception text (the original tess_svg message construction re-ran src.at() inside the
+// catch handler and leaked a raw std::out_of_range instead of the intended runtime_error).
+static std::string safeToken(const std::vector<std::string> &src, std::size_t index)
+{
+    return index < src.size() ? src[index] : "<missing>";
+}
+
 GlVertex TagDParser::getXY(std::vector<std::string> &src, size_t &index)
 {
     index += 2;
@@ -544,8 +552,8 @@ GlVertex TagDParser::getXY(std::vector<std::string> &src, size_t &index)
     }
     catch (std::exception &e)
     {
-        throw std::runtime_error(
-          std::format("getXY(): {}. X = {}, Y = {}", e.what(), src.at(index - 1), src.at(index)));
+        throw std::runtime_error(std::format("getXY(): {}. X = {}, Y = {}", e.what(),
+                                             safeToken(src, index - 1), safeToken(src, index)));
     }
 }
 
@@ -557,7 +565,8 @@ GlVertex TagDParser::getX(std::vector<std::string> &src, size_t &index)
     }
     catch (std::exception &e)
     {
-        throw std::runtime_error(std::format("getX(): {}. X = {}", e.what(), src.at(index)));
+        throw std::runtime_error(
+          std::format("getX(): {}. X = {}", e.what(), safeToken(src, index)));
     }
 }
 
@@ -569,7 +578,8 @@ GlVertex TagDParser::getY(std::vector<std::string> &src, size_t &index)
     }
     catch (std::exception &e)
     {
-        throw std::runtime_error(std::format("getY(): {}. Y = {}", e.what(), src.at(index)));
+        throw std::runtime_error(
+          std::format("getY(): {}. Y = {}", e.what(), safeToken(src, index)));
     }
 }
 

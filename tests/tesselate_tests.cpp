@@ -141,7 +141,7 @@ TEST_P(TesselationIntegrationTest, CompareParserVsManual)
     const Polyline hourglass_manual = {{0.0f, 0.0f}, {10.0f, 10.0f}, {10.0f, 0.0f}, {0.0f, 10.0f}};
 
     Tesselate tess;
-    auto result_manual = tess.process({hourglass_manual}, GetParam().mode);
+    const auto result_manual = tess.process({hourglass_manual}, GetParam().mode);
     const double area_manual = calculatePolygonArea(result_manual);
 
     // --- МЕТОД Б: Через SvgParsers (Parser-driven) ---
@@ -152,7 +152,7 @@ TEST_P(TesselationIntegrationTest, CompareParserVsManual)
     ASSERT_NO_THROW({ parser_loops = SvgParsers::parsePolygon(node, identity()); })
       << "Parser failed to process valid polygon string";
 
-    auto result_parser = tess.process(parser_loops, GetParam().mode);
+    const auto result_parser = tess.process(parser_loops, GetParam().mode);
     const double area_parser = calculatePolygonArea(result_parser);
 
     // --- СРАВНЕНИЕ ---
@@ -183,9 +183,9 @@ TEST_P(TesselationIntegrationTest, ParserWithTransform)
     auto parentTrans = identity();
     updateTransform(group, parentTrans);
 
-    auto loops = SvgParsers::parsePolygon(node, parentTrans);
+    const auto loops = SvgParsers::parsePolygon(node, parentTrans);
     Tesselate tess;
-    auto result = tess.process(loops, GetParam().mode);
+    const auto result = tess.process(loops, GetParam().mode);
 
     // Точка (10,10) * Scale(2,1) + Trans(50,50) = 10 * 2 + 50; 10*1 + 50 = 70;60
     // Проверим последнюю точку треугольника/полигона

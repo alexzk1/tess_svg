@@ -3,9 +3,18 @@
 #include "tess_svg/processing_data.hpp"
 #include "tests_utils.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdlib>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <ios>
+#include <iterator>
+#include <limits>
 #include <numbers>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -15,6 +24,11 @@
 #include <vector>
 
 #include <gtest/gtest.h>
+
+// Rasterization knobs shared with the engine pipeline (defined in tagdparser.cpp, normally set
+// from main() CLI options).
+extern float BEIZER_FLATNESS;      // NOLINT
+extern std::size_t ELLIPSE_POINTS; // NOLINT
 
 // Topological Simplification Note: To ensure compatibility with downstream processors (e.g., 2D
 // physics engines), internal holes are integrated into the exterior boundary during tessellation.
@@ -109,7 +123,7 @@ TEST(MathUnitTest, HolesDetectorSelfCheck)
         std::stringstream ss(tc.svg);
 
         Observation obs;
-        auto world = loadSvgWorld(ss); // Загружаем "сырой" мир из XML
+        const auto world = loadSvgWorld(ss); // Загружаем "сырой" мир из XML
 
         // --- ЗАПУСК КОНВЕЙЕРА С ПЕРЕХВАТОМ СОСТОЯНИЯ ---
         std::ignore =
@@ -404,10 +418,10 @@ TEST_F(SvgIntegrationTest, TransformerOrderAndExecution)
 
 TEST_F(SvgIntegrationTest, TransformerIdentity)
 {
-    auto scaleTransformer = [](SvgWorld &w) {
-        for (auto &group : w.scene)
+    const auto scaleTransformer = [](SvgWorld &w) {
+        for (const auto &group : w.scene)
         {
-            for (auto &element : group.elements)
+            for (const auto &element : group.elements)
             {
                 EXPECT_TRUE(!element.isEmpty());
                 EXPECT_EQ(element.id(), "rect");
@@ -416,7 +430,7 @@ TEST_F(SvgIntegrationTest, TransformerIdentity)
     };
 
     bool called = false;
-    auto transformer = [&](SvgWorld &w) {
+    const auto transformer = [&](SvgWorld &w) {
         called = true;
         ASSERT_FALSE(w.scene.empty());
         w.scene[0].id_ += "_transformed";
@@ -1033,6 +1047,566 @@ TEST_F(SvgIntegrationTest, NoClippingViewBox)
     std::stringstream ss(svg_zero);
     const auto final_world = loadSvgWorld(ss, kDisableClip);
     EXPECT_NEAR(calculateTotalWorldArea(final_world), 2500, 1e-4) << "Clip was disabled.";
+}
+
+//==============================================================================
+// Repro tests for issue/tess_svg_clip_transform_bug.md (clip-path vs transforms).
+//
+// CONTRACT (confirmed with the game-chain owner): tess_svg output must contain the
+// EXTERNAL SHAPE ONLY. Noise spots exist to simulate grain inside a plate; they are
+// clipped so they can never leave the shape, and `unionElementsTransformer` then
+// merges everything into the exterior contour - interior noise is ABSORBED and must
+// NOT appear in the final JSON. The same holds for transformed scenes: the whole
+// scene translates together and the final JSON is still just the (translated) shape.
+//
+// Scenes A-E of the bug report, re-checked against that contract:
+//   A: addNoise scene, no transform      -> OK: clip keeps the 158 circles intersecting
+//      the clip diamond, union absorbs them, final JSON = plate only. (The report's
+//      "children are silently dropped" was a MISDIAGNOSIS: it inspected the final JSON
+//      where absorption hides correctly-clipped noise. See after-clip assertions.)
+//   B: addNoise scene + translate(60,40) -> BROKEN: children ARE parsed translated, but
+//      the clip mask stays in raw <defs> coordinates, so translated circles are cut by
+//      the UNTRANSFORMED diamond; fragments outside the translated plate survive and
+//      leak into the final JSON as separate noise polygons (34 extra entities).
+//   C: minimal <rect clip-path> inside a transformed <g> -> BROKEN: per SVG 1.1
+//      ("clipPathUnits=userSpaceOnUse": clip contents live in the user space of the
+//      element REFERENCING the clipPath, ancestor transforms included) the clip rect
+//      must map to world [110..150]x[90..130]; tess_svg intersects against the raw
+//      clip rect and yields [70..90]x[50..90].
+//   D: control - transform WITHOUT clip (must pass before and after any fix).
+//   E: minimal untransformed <g clip-path> -> OK at both stages: blue circle (inside
+//      the clip region) survives clipping, green (outside) is cut off; final JSON =
+//      red rect only (union absorption). The report's "both circles dropped" claim
+//      refers to the final JSON and is expected shape-only behavior, not a bug.
+//
+// Status on the buggy code: A, D and E PASS (they pin the correct contract); C and B
+// FAIL by design - they are the acceptance criteria for the clip-transform fix.
+//
+// Sharp clip-mechanism assertions target the world snapshot taken right after
+// `clipByDefsTransformer` (the `afterClip` stage), because union absorption makes the
+// final world blind to "clipped correctly" vs "dropped" for interior noise.
+//
+// Run: ./build/Desktop-Debug/tess_svg_tests --gtest_filter='*ClipTransformBug*'
+//==============================================================================
+
+namespace {
+
+using Pt = std::pair<double, double>;
+
+/// @brief Tolerance for exact geometry comparisons (float pipeline + Clipper rounding).
+constexpr double kGeomTol = 1e-2;
+
+/// @brief Tolerance for "vertex stays inside the clip region" checks (matches the bug report).
+constexpr double kClipTol = 0.5;
+
+/// @brief Resolves a path inside <repo>/test_data/ regardless of the current working directory.
+std::filesystem::path clipBugTestData(const std::string &fileName)
+{
+    // __FILE__ is <repo>/tests/svg_integration_tests.cpp as passed to the compiler (absolute).
+    return std::filesystem::path(__FILE__).parent_path().parent_path() / "test_data" / fileName;
+}
+
+std::string readWholeFile(const std::filesystem::path &path)
+{
+    std::ifstream stream(path, std::ios::in);
+    return {std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>{}};
+}
+
+/// @brief All scene vertices (Loops or already-finalized Polyline), in world coordinates.
+std::vector<Pt> collectVerts(const SvgWorld &world)
+{
+    std::vector<Pt> pts;
+    for (const auto &group : world.scene)
+    {
+        for (const auto &element : group.elements)
+        {
+            if (const auto *loops = std::get_if<Loops>(&element.data))
+            {
+                for (const auto &polyline : *loops)
+                {
+                    for (const auto &v : polyline)
+                    {
+                        pts.emplace_back(static_cast<double>(v.x()), static_cast<double>(v.y()));
+                    }
+                }
+            }
+            else if (const auto *polyline = std::get_if<Polyline>(&element.data))
+            {
+                for (const auto &v : *polyline)
+                {
+                    pts.emplace_back(static_cast<double>(v.x()), static_cast<double>(v.y()));
+                }
+            }
+        }
+    }
+    return pts;
+}
+
+std::vector<Pt> collectGroupVerts(const SvgGroup &group)
+{
+    const SvgWorld single{.scene = {group}, .defs = {}};
+    return collectVerts(single);
+}
+
+struct VertBBox
+{
+    double minX = 0.0;
+    double minY = 0.0;
+    double maxX = 0.0;
+    double maxY = 0.0;
+};
+
+std::optional<VertBBox> bboxOf(const std::vector<Pt> &pts)
+{
+    if (pts.empty())
+    {
+        return std::nullopt;
+    }
+    VertBBox box;
+    box.minX = box.maxX = pts.front().first;
+    box.minY = box.maxY = pts.front().second;
+    for (const auto &[x, y] : pts)
+    {
+        box.minX = std::min(box.minX, x);
+        box.maxX = std::max(box.maxX, x);
+        box.minY = std::min(box.minY, y);
+        box.maxY = std::max(box.maxY, y);
+    }
+    return box;
+}
+
+std::string bboxString(const std::optional<VertBBox> &box)
+{
+    if (!box.has_value())
+    {
+        return "<empty>";
+    }
+    return std::format("x[{:.3f}..{:.3f}] y[{:.3f}..{:.3f}]", box->minX, box->maxX, box->minY,
+                       box->maxY);
+}
+
+/// @brief Number of vertices OUTSIDE the L1 (taxi) ball around (cx, cy) with radius `radius`.
+std::size_t countOutsideL1(const std::vector<Pt> &pts, double cx, double cy, double radius,
+                           double tol)
+{
+    return std::count_if(pts.begin(), pts.end(), [&](const Pt &p) {
+        return std::abs(p.first - cx) + std::abs(p.second - cy) > radius + tol;
+    });
+}
+
+/// @brief Distance from (cx, cy) to the closest vertex. Used to prove presence/absence of a
+/// specific circle: its tessellated vertices sit exactly at distance r from the center, so a
+/// surviving circle yields ~r here while a dropped one leaves only far-away foreign geometry.
+double minVertexDistance(const std::vector<Pt> &pts, double cx, double cy)
+{
+    double best = std::numeric_limits<double>::max();
+    for (const auto &[x, y] : pts)
+    {
+        best = std::min(best, std::hypot(x - cx, y - cy));
+    }
+    return best;
+}
+
+std::string describeElement(const ParsedSvgElement &element)
+{
+    const char *dataType =
+      std::holds_alternative<Loops>(element.data)
+        ? "Loops"
+        : (std::holds_alternative<Polyline>(element.data) ? "Polyline" : "empty");
+    std::vector<Pt> one;
+    const SvgWorld single{.scene = {SvgGroup{"", {element}, {}}}, .defs = {}};
+    one = collectVerts(single);
+    return std::format("element id='{}' data={} vertices={} bbox={}", element.id(), dataType,
+                       one.size(), bboxString(bboxOf(one)));
+}
+
+/// @brief Compact human-readable dump of defs + scene structure, for failure messages and gdb
+/// sessions.
+std::string describeWorld(const SvgWorld &world)
+{
+    std::ostringstream os;
+    os << "--- world dump ---\n";
+    os << "defs: " << world.defs.size() << " group(s)\n";
+    for (const auto &group : world.defs)
+    {
+        os << "  defs g id='" << group.id() << "' elements=" << group.elements.size()
+           << " bbox=" << bboxString(bboxOf(collectGroupVerts(group))) << "\n";
+    }
+    os << "scene: " << world.scene.size() << " group(s)\n";
+    for (std::size_t i = 0; i < world.scene.size(); ++i)
+    {
+        const auto &group = world.scene[i];
+        const auto clipIt = group.attributes.find("clip-path");
+        const auto transIt = group.attributes.find("transform");
+        os << "  scene[" << i << "] g id='" << group.id() << "'"
+           << (clipIt != group.attributes.end() ? " clip-path=" + clipIt->second : "")
+           << (transIt != group.attributes.end() ? " transform=" + transIt->second : "")
+           << " elements=" << group.elements.size()
+           << " bbox=" << bboxString(bboxOf(collectGroupVerts(group))) << "\n";
+        const std::size_t detailed = std::min<std::size_t>(group.elements.size(), 6u);
+        for (std::size_t k = 0; k < detailed; ++k)
+        {
+            os << "    " << describeElement(group.elements[k]) << "\n";
+        }
+        if (group.elements.size() > detailed)
+        {
+            os << "    ... " << (group.elements.size() - detailed) << " more element(s)\n";
+        }
+    }
+    return os.str();
+}
+
+/// @brief Runs the engine pipeline (clip -> union -> finalize) and snapshots the world right
+/// after clipByDefsTransformer, where per-element clipping results are still observable.
+struct ClipBugPipelineResult
+{
+    SvgWorld afterClip;  ///< Snapshot taken immediately after clipByDefsTransformer.
+    SvgWorld finalWorld; ///< Fully processed world (clip -> union -> finalize).
+};
+
+ClipBugPipelineResult runClipToFinalPipeline(const std::string &svgContent)
+{
+    std::stringstream ss(svgContent);
+    SvgWorld snapshot;
+    SvgWorld finalWorld = SvgWorldTransformers()
+                            .addTransformer(&clipByDefsTransformer)
+                            .addTransformer([&snapshot](SvgWorld &w) {
+                                snapshot = w;
+                            })
+                            .addTransformer(&unionElementsTransformer)
+                            .buildSurroundingPolygons(loadSvgWorld(ss));
+    return ClipBugPipelineResult{std::move(snapshot), std::move(finalWorld)};
+}
+
+/// @brief Scoped override of the global ellipse rasterization density.
+struct EllipsePointsGuard
+{
+    const std::size_t saved;
+    explicit EllipsePointsGuard(std::size_t points) :
+        saved(ELLIPSE_POINTS)
+    {
+        ELLIPSE_POINTS = points;
+    }
+    ~EllipsePointsGuard()
+    {
+        ELLIPSE_POINTS = saved;
+    }
+};
+
+} // namespace
+
+// --- Scene D (control): transform without clip. Passes before AND after the fix. -------
+
+TEST_F(SvgIntegrationTest, ClipTransformBugDTransformWithoutClipControl)
+{
+    const std::string svg = R"svg(
+<svg xmlns="http://www.w3.org/2000/svg" width="300" height="260">
+  <g transform="translate(60, 40)">
+    <rect x="10" y="10" width="80" height="80" fill="#ff0000" />
+  </g>
+</svg>)svg";
+
+    const auto pipeline = runClipToFinalPipeline(svg);
+    const auto pts = collectVerts(pipeline.finalWorld);
+    const auto box = bboxOf(pts);
+
+    {
+        SCOPED_TRACE("Scene D control: transformed rect must land at x[70..150] y[50..130].");
+        SCOPED_TRACE(describeWorld(pipeline.finalWorld));
+        ASSERT_TRUE(box.has_value()) << "No geometry produced at all.";
+        EXPECT_NEAR(box->minX, 70.0, kGeomTol);
+        EXPECT_NEAR(box->maxX, 150.0, kGeomTol);
+        EXPECT_NEAR(box->minY, 50.0, kGeomTol);
+        EXPECT_NEAR(box->maxY, 130.0, kGeomTol);
+    }
+    EXPECT_NEAR(calculateTotalWorldArea(pipeline.finalWorld), 6400.0, 1e-2);
+}
+
+// --- Scene C: minimal transformed element with clip-path. ------------------------------
+
+TEST_F(SvgIntegrationTest, ClipTransformBugCMinimalTransformedClip)
+{
+    /*
+       Per SVG 1.1 (clipPathUnits="userSpaceOnUse") the clipPath contents are expressed in the
+       user space of the element REFERENCING the clipPath - ancestor transforms included:
+         clip rect (50,50,40,40) -> world [110..150] x [90..130]  (after translate(60,40))
+         rect geometry           -> world [70..150] x [50..130]   (after translate(60,40))
+         expected intersection   -> [110..150] x [90..130], area 1600.
+       Buggy behavior intersects against the RAW clip rect [50..90] x [50..90] and yields
+       [70..90] x [50..90].
+    */
+    const std::string svg = R"svg(
+<svg xmlns="http://www.w3.org/2000/svg" width="300" height="260">
+  <defs>
+    <clipPath clipPathUnits="userSpaceOnUse" id="clipID">
+      <rect x="50" y="50" width="40" height="40" />
+    </clipPath>
+  </defs>
+  <g transform="translate(60, 40)" id="transformID">
+    <rect id="rectID" x="10" y="10" width="80" height="80" fill="#ff0000" clip-path="url(#clipID)" />
+  </g>
+</svg>)svg";
+
+    const auto pipeline = runClipToFinalPipeline(svg);
+
+    {
+        SCOPED_TRACE("Scene C after-clip stage: one group, one clipped element.");
+        SCOPED_TRACE(describeWorld(pipeline.afterClip));
+        ASSERT_EQ(pipeline.afterClip.scene.size(), 1u);
+        ASSERT_EQ(pipeline.afterClip.scene[0].elements.size(), 1u);
+
+        const auto box = bboxOf(collectVerts(pipeline.afterClip));
+        ASSERT_TRUE(box.has_value());
+        EXPECT_NEAR(box->minX, 110.0, kGeomTol)
+          << "Clip geometry must be transformed by the referencing element's user space.";
+        EXPECT_NEAR(box->maxX, 150.0, kGeomTol);
+        EXPECT_NEAR(box->minY, 90.0, kGeomTol);
+        EXPECT_NEAR(box->maxY, 130.0, kGeomTol);
+    }
+    {
+        SCOPED_TRACE("Scene C final stage: intersection square x[110..150] y[90..130], area 1600.");
+        SCOPED_TRACE(describeWorld(pipeline.finalWorld));
+        const auto box = bboxOf(collectVerts(pipeline.finalWorld));
+        ASSERT_TRUE(box.has_value());
+        EXPECT_NEAR(box->minX, 110.0, kGeomTol);
+        EXPECT_NEAR(box->maxX, 150.0, kGeomTol);
+        EXPECT_NEAR(box->minY, 90.0, kGeomTol);
+        EXPECT_NEAR(box->maxY, 130.0, kGeomTol);
+        EXPECT_NEAR(calculateTotalWorldArea(pipeline.finalWorld), 1600.0, 1e-2);
+    }
+}
+
+// --- Scene E: minimal untransformed clipped group. -------------------------------------
+
+TEST_F(SvgIntegrationTest, ClipTransformBugEMinimalUntransformedGroupClip)
+{
+    /*
+       <g clip-path="url(#c)"> holds:
+         - blue circle (70,70) r=5, fully INSIDE the clip rect [50..90]x[50..90] -> must survive;
+         - green circle (20,20) r=5, fully OUTSIDE -> must be dropped.
+       Buggy behavior drops BOTH children (the whole clipped group vanishes).
+
+       The final world cannot observe the difference here: union would absorb the blue circle
+       into the overlapping red rect anyway - hence the after-clip stage assertions.
+    */
+    const std::string svg = R"svg(
+<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">
+  <defs>
+    <clipPath clipPathUnits="userSpaceOnUse" id="c">
+      <rect x="50" y="50" width="40" height="40" />
+    </clipPath>
+  </defs>
+  <rect x="10" y="10" width="80" height="80" fill="#ff0000" />
+  <g clip-path="url(#c)">
+    <circle cx="70" cy="70" r="5" fill="#0000ff" />
+    <circle cx="20" cy="20" r="5" fill="#00ff00" />
+  </g>
+</svg>)svg";
+
+    const auto pipeline = runClipToFinalPipeline(svg);
+
+    {
+        SCOPED_TRACE("Scene E after-clip stage: red rect group + clipped group with blue only.");
+        SCOPED_TRACE(describeWorld(pipeline.afterClip));
+        // scene[0]: unclipped red rect; scene[1]: the clipped <g> (must not vanish).
+        ASSERT_EQ(pipeline.afterClip.scene.size(), 2u)
+          << "The clipped group must survive clipping (currently dropped entirely).";
+
+        const auto redBox = bboxOf(collectGroupVerts(pipeline.afterClip.scene[0]));
+        ASSERT_TRUE(redBox.has_value());
+        EXPECT_NEAR(redBox->minX, 10.0, kGeomTol);
+        EXPECT_NEAR(redBox->maxX, 90.0, kGeomTol);
+        EXPECT_NEAR(redBox->minY, 10.0, kGeomTol);
+        EXPECT_NEAR(redBox->maxY, 90.0, kGeomTol);
+
+        ASSERT_EQ(pipeline.afterClip.scene[1].elements.size(), 1u)
+          << "Exactly one child (the blue circle inside the clip region) must survive; "
+          << "the green circle lies outside the clip rect.";
+
+        const auto blueBox = bboxOf(collectGroupVerts(pipeline.afterClip.scene[1]));
+        ASSERT_TRUE(blueBox.has_value());
+        EXPECT_NEAR(blueBox->minX, 65.0, kGeomTol) << "Blue circle bbox must be ~x[65..75].";
+        EXPECT_NEAR(blueBox->maxX, 75.0, kGeomTol);
+        EXPECT_NEAR(blueBox->minY, 65.0, kGeomTol) << "Blue circle bbox must be ~y[65..75].";
+        EXPECT_NEAR(blueBox->maxY, 75.0, kGeomTol);
+    }
+    {
+        SCOPED_TRACE("Scene E final stage (shape-only contract): the blue circle lies inside the "
+                     "red rect, so union absorbs it - final JSON is the red rect ONLY.");
+        SCOPED_TRACE(describeWorld(pipeline.finalWorld));
+        ASSERT_EQ(pipeline.finalWorld.scene.size(), 1u);
+        ASSERT_EQ(pipeline.finalWorld.scene[0].elements.size(), 1u);
+        const auto box = bboxOf(collectVerts(pipeline.finalWorld));
+        ASSERT_TRUE(box.has_value());
+        EXPECT_NEAR(box->minX, 10.0, kGeomTol);
+        EXPECT_NEAR(box->maxX, 90.0, kGeomTol);
+        EXPECT_NEAR(box->minY, 10.0, kGeomTol);
+        EXPECT_NEAR(box->maxY, 90.0, kGeomTol);
+        EXPECT_NEAR(calculateTotalWorldArea(pipeline.finalWorld), 6400.0, 1e-2);
+    }
+}
+
+// --- Scene A: full addNoise scene, no transform (fixture from the bug report). ---------
+
+TEST_F(SvgIntegrationTest, ClipTransformBugAAddNoiseUntransformed)
+{
+    /*
+       Fixture: test_data/clip_bug_a_addnoise_untransformed.svg - the exact scene A of the bug
+       report: 300 circles inside <g clip-path="url(#auto-unique-1001)">, clipPath clones the
+       plate diamond (center (100,100), L1 radius 90). Precomputed from the fixture:
+         - 158 circles intersect the clip diamond -> must survive clipping (23 of them trimmed).
+           Support criterion: a circle intersects the closed L1 ball iff max(0, d - 90) <=
+       r*sqrt(2), where d = L1 distance of the center (steepest L1 descent is diagonal); nearest
+       margins are +/-0.02, so the count is exact;
+         - 142 circles lie fully inside, the rest are cut off entirely;
+         - the circle at (144.6130, 95.1479) r=1.78 lies fully inside and is >= 9 units away from
+           any other circle -> presence is unambiguous via vertex distance.
+       This scene PASSES on the buggy code too: the report's "all 300 circles dropped" claim was
+       about the FINAL JSON, where union absorption of interior noise is the intended shape-only
+       behavior. The after-clip assertions below prove the clip machinery keeps the children.
+    */
+    const EllipsePointsGuard ellipseGuard{128}; // engine pipeline runs with --epoints 128
+
+    const std::filesystem::path svgPath = clipBugTestData("clip_bug_a_addnoise_untransformed.svg");
+    ASSERT_TRUE(std::filesystem::exists(svgPath)) << "Missing test fixture: " << svgPath;
+    const auto pipeline = runClipToFinalPipeline(readWholeFile(svgPath));
+
+    {
+        SCOPED_TRACE("Scene A after-clip stage: plate group + clipped group with 158 circles.");
+        SCOPED_TRACE(describeWorld(pipeline.afterClip));
+        ASSERT_EQ(pipeline.afterClip.scene.size(), 2u);
+        ASSERT_EQ(pipeline.afterClip.scene[0].elements.size(), 1u) << "Plate must survive.";
+        EXPECT_EQ(pipeline.afterClip.scene[1].elements.size(), 158u)
+          << "The 158 circles intersecting the clip diamond must survive clipping "
+          << "(children of a clipped group are NOT dropped by the clip machinery).";
+    }
+    {
+        SCOPED_TRACE("Scene A containment: no vertex may leave the clip diamond.");
+        const auto pts = collectVerts(pipeline.afterClip);
+        ASSERT_FALSE(pts.empty());
+        EXPECT_EQ(countOutsideL1(pts, 100.0, 100.0, 90.0, kClipTol), 0u)
+          << "Clipped geometry must stay inside the clip region (diamond centered at (100,100)).";
+    }
+    {
+        SCOPED_TRACE("Scene A presence: fully-inside circle must not be dropped.");
+        const auto pts = collectVerts(pipeline.afterClip);
+        EXPECT_NEAR(minVertexDistance(pts, 144.6130, 95.1479), 1.78, 0.05)
+          << "Circle at (144.6130, 95.1479) r=1.78 lies fully inside the clip region; its "
+          << "vertices must remain at distance ~r from the center.";
+    }
+    {
+        SCOPED_TRACE("Scene A final stage (shape-only contract): interior noise is absorbed by "
+                     "union, final JSON must contain the plate ONLY.");
+        SCOPED_TRACE(describeWorld(pipeline.finalWorld));
+        ASSERT_EQ(pipeline.finalWorld.scene.size(), 1u)
+          << "Interior noise must be merged into the exterior contour, not emitted as entities.";
+        ASSERT_EQ(pipeline.finalWorld.scene[0].elements.size(), 1u);
+        const auto box = bboxOf(collectVerts(pipeline.finalWorld));
+        ASSERT_TRUE(box.has_value());
+        EXPECT_NEAR(box->minX, 10.0, kGeomTol);
+        EXPECT_NEAR(box->maxX, 190.0, kGeomTol);
+        EXPECT_NEAR(box->minY, 10.0, kGeomTol);
+        EXPECT_NEAR(box->maxY, 190.0, kGeomTol);
+        // Diamond with both diagonals = 180 -> area = 180 * 180 / 2 = 16200.
+        EXPECT_NEAR(calculateTotalWorldArea(pipeline.finalWorld), 16200.0, 1e-2);
+    }
+}
+
+// --- Scene B: full addNoise scene with translate(60, 40) (fixture from the bug report). -
+
+TEST_F(SvgIntegrationTest, ClipTransformBugBAddNoiseTransformed)
+{
+    /*
+       Fixture: test_data/clip_bug_b_addnoise_transformed.svg - scene A wrapped into
+       <g transform="translate(60, 40)">. Per spec everything translates together:
+         - plate diamond corners -> (160,50), (250,140), (160,230), (70,140);
+         - clip region           -> translated diamond, center (160,140), L1 radius 90;
+         - circle at local (144.6130, 95.1479) r=1.78 must appear at the TRANSLATED center
+           (204.6130, 135.1479);
+         - ZERO vertices outside the translated diamond; final JSON = translated plate ONLY.
+
+       ACTUAL mechanism on the buggy code (more precise than the report's "children lose the
+       transform"): children ARE parsed with the ancestor translate baked in, but the clip mask
+       stays in raw <defs> coordinates, so translated circles are intersected with the
+       UNTRANSFORMED diamond. Circles whose translated position falls outside the raw diamond
+       are cut away entirely (e.g. the one at (204.6130, 135.1479) below is missing); circles
+       near the lens of the two diamonds are trimmed and their fragments leak OUTSIDE the
+       translated plate, becoming separate noise polygons in the final JSON (~5195 of 5281
+       vertices outside the translated diamond, 34 extra entities). The check at
+       (77.9130, 138.4000) passes even on the buggy code: that circle's translated position lies
+       inside the raw diamond too, so it survives whole - proof that the parsing stage transforms
+       children correctly and the fault is isolated to the clip stage.
+    */
+    const EllipsePointsGuard ellipseGuard{128}; // engine pipeline runs with --epoints 128
+
+    const std::filesystem::path svgPath = clipBugTestData("clip_bug_b_addnoise_transformed.svg");
+    ASSERT_TRUE(std::filesystem::exists(svgPath)) << "Missing test fixture: " << svgPath;
+    const auto pipeline = runClipToFinalPipeline(readWholeFile(svgPath));
+
+    {
+        SCOPED_TRACE("Scene B after-clip stage: translated plate corners must be present.");
+        SCOPED_TRACE(describeWorld(pipeline.afterClip));
+        ASSERT_EQ(pipeline.afterClip.scene.size(), 2u);
+        const auto plateBox = bboxOf(collectGroupVerts(pipeline.afterClip.scene[0]));
+        ASSERT_TRUE(plateBox.has_value());
+        EXPECT_NEAR(plateBox->minX, 70.0, kGeomTol) << "Translated plate spans x[70..250].";
+        EXPECT_NEAR(plateBox->maxX, 250.0, kGeomTol);
+        EXPECT_NEAR(plateBox->minY, 50.0, kGeomTol) << "Translated plate spans y[50..230].";
+        EXPECT_NEAR(plateBox->maxY, 230.0, kGeomTol);
+
+        const auto platePts = collectGroupVerts(pipeline.afterClip.scene[0]);
+        for (const auto &[cx, cy] :
+             {std::pair{160.0, 50.0}, {250.0, 140.0}, {160.0, 230.0}, {70.0, 140.0}})
+        {
+            EXPECT_LT(minVertexDistance(platePts, cx, cy), 0.5)
+              << "Translated plate corner (" << cx << ", " << cy << ") is missing.";
+        }
+    }
+    {
+        SCOPED_TRACE("Scene B after-clip stage (mechanism documentation): a circle whose "
+                     "translated position lies inside the RAW diamond too survives whole at its "
+                     "correct translated position even with the bug - children ARE transformed at "
+                     "parse time.");
+        const auto pts = collectVerts(pipeline.afterClip);
+        EXPECT_NEAR(minVertexDistance(pts, 77.9130, 138.4000), 1.77, 0.05)
+          << "Circle at local (17.9130, 98.4000) r=1.77 must sit at its translated center "
+          << "(77.9130, 138.4000); if this fails, the parsing stage regressed.";
+    }
+    {
+        SCOPED_TRACE(
+          "Scene B after-clip stage: clipped children must be cut by the TRANSLATED clip region.");
+        const auto pts = collectVerts(pipeline.afterClip);
+        ASSERT_FALSE(pts.empty());
+        EXPECT_EQ(countOutsideL1(pts, 160.0, 140.0, 90.0, kClipTol), 0u)
+          << "Every vertex must lie inside the TRANSLATED clip diamond (center (160,140)); "
+          << "currently the clip mask stays in raw <defs> coordinates, so translated children "
+          << "are cut by the UNTRANSFORMED diamond and fragments leak outside the plate.";
+    }
+    {
+        SCOPED_TRACE("Scene B after-clip stage: circle must sit at its TRANSLATED center.");
+        const auto pts = collectVerts(pipeline.afterClip);
+        EXPECT_NEAR(minVertexDistance(pts, 204.6130, 135.1479), 1.78, 0.05)
+          << "Circle at local (144.6130, 95.1479) r=1.78 must appear translated to "
+          << "(204.6130, 135.1479).";
+    }
+    {
+        SCOPED_TRACE("Scene B final stage (shape-only contract): noise must be fully absorbed "
+                     "into the translated plate - final JSON is the plate ONLY.");
+        SCOPED_TRACE(describeWorld(pipeline.finalWorld));
+        ASSERT_EQ(pipeline.finalWorld.scene.size(), 1u)
+          << "Interior noise must be merged into the exterior contour; with the buggy clip, "
+          << "fragments outside the translated plate leak into the final JSON as separate "
+          << "noise polygons.";
+        ASSERT_EQ(pipeline.finalWorld.scene[0].elements.size(), 1u);
+        const auto box = bboxOf(collectVerts(pipeline.finalWorld));
+        ASSERT_TRUE(box.has_value());
+        EXPECT_NEAR(box->minX, 70.0, kGeomTol) << "Translated plate spans x[70..250].";
+        EXPECT_NEAR(box->maxX, 250.0, kGeomTol);
+        EXPECT_NEAR(box->minY, 50.0, kGeomTol) << "Translated plate spans y[50..230].";
+        EXPECT_NEAR(box->maxY, 230.0, kGeomTol);
+        // Diamond with both diagonals = 180 -> area = 180 * 180 / 2 = 16200.
+        EXPECT_NEAR(calculateTotalWorldArea(pipeline.finalWorld), 16200.0, 1e-2);
+    }
 }
 
 } // namespace Test

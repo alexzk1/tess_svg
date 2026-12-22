@@ -164,9 +164,13 @@ T iwrap(T val, T hi, std::true_type)
     static_assert(std::numeric_limits<T>::is_integer, "T must be integer type.");
     static_assert(std::is_signed<T>::value, "T must be signed one.");
     if (val < 0)
+    {
         return ((val % hi) + hi) % hi;
+    }
     else
+    {
         return val % hi;
+    }
 }
 
 template <class T>
@@ -188,7 +192,9 @@ template <class T, int precission>
 inline T roundTo(T value)
 {
     if (std::numeric_limits<T>::is_integer)
+    {
         return value;
+    }
     constexpr T err = std::numeric_limits<T>::round_error() * std::numeric_limits<T>::epsilon();
 
     constexpr int64_t e = std::pow(10, precission);

@@ -47,7 +47,7 @@ IncludeCategories:
   - Regex:           '<[A-Za-z0-9.\Q/-_\E]+>'
     Priority:        20
 
-# Опционально, если вы хотите явно указать Allman стилизацию
+# Optional, if you want to explicitly specify Allman styling
 BreakBeforeBraces: Custom
 BraceWrapping:
   AfterFunction: true
@@ -84,7 +84,7 @@ SpaceBeforeParensOptions:
   AfterRequiresInClause: false
   BeforeNonEmptyParentheses: false
 
-# Другие настройки
+# Other settings
 IndentWidth: 4
 ColumnLimit: 100
 ContinuationIndentWidth: 2
@@ -106,6 +106,7 @@ AllowShortIfStatementsOnASingleLine: false
 AllowShortLoopsOnASingleLine: false
 AllowShortBlocksOnASingleLine: Never
 AllowShortCaseLabelsOnASingleLine: false
+InsertBraces: true
 
 AlignOperands: Align
 BreakAfterAttributes: Always
@@ -139,3 +140,4 @@ Standard: c++20
 #BreakFunctionDefinitionParameters: false
 #clang-20
 #BreakBinaryOperations: RespectPrecedence
+

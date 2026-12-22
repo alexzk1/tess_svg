@@ -43,6 +43,9 @@ struct RecursionParameters
 {
     GlVertex::trans_matrix_t parentTrans = GlVertex::getIdentity();
     Loops singleNodeLoops{};
+    /// @brief Effective transform of a parsed leaf element (ancestors + own `transform`), set in
+    /// the leaf branch of parseSvgWorld and copied into the created ParsedSvgElement.
+    GlVertex::trans_matrix_t worldTransform = GlVertex::getIdentity();
 };
 
 // Вспомогательная функция для отсечения одного ребра против одной стороны границы (AABB Clipping)
@@ -88,7 +91,9 @@ void clipAgainstSide(Polyline &loop, auto isInside, auto getIntersectFunc)
 void clipLoopToViewBox(std::vector<GlVertex> &loop, const SvgViewBox &box)
 {
     if (loop.empty())
+    {
         return;
+    }
 
     // 1. Отсекаем по Левой границе (X < left)
     clipAgainstSide(
@@ -97,7 +102,7 @@ void clipLoopToViewBox(std::vector<GlVertex> &loop, const SvgViewBox &box)
           return p.x() >= box.left;
       },
       [&](const GlVertex &a, const GlVertex &b) {
-          const float t = (box.left - a.x()) / (b.x() - a.x());
+          const auto t = static_cast<float>((box.left - a.x()) / (b.x() - a.x()));
           return GlVertex{box.left, a.y() + t * (b.y() - a.y())};
       });
 
@@ -108,7 +113,7 @@ void clipLoopToViewBox(std::vector<GlVertex> &loop, const SvgViewBox &box)
           return p.x() <= (box.left + box.width);
       },
       [&](const GlVertex &a, const GlVertex &b) {
-          const float t = ((box.left + box.width) - a.x()) / (b.x() - a.x());
+          const auto t = ((box.left + box.width) - a.x()) / (b.x() - a.x());
           return GlVertex{box.left + box.width, a.y() + t * (b.y() - a.y())};
       });
 
@@ -119,7 +124,7 @@ void clipLoopToViewBox(std::vector<GlVertex> &loop, const SvgViewBox &box)
           return p.y() >= box.top;
       },
       [&](const GlVertex &a, const GlVertex &b) {
-          float t = (box.top - a.y()) / (b.y() - a.y());
+          const auto t = (box.top - a.y()) / (b.y() - a.y());
           return GlVertex{a.x() + t * (b.x() - a.x()), box.top};
       });
 
@@ -130,7 +135,7 @@ void clipLoopToViewBox(std::vector<GlVertex> &loop, const SvgViewBox &box)
           return p.y() <= (box.top + box.height);
       },
       [&](const GlVertex &a, const GlVertex &b) {
-          float t = ((box.top + box.height) - a.y()) / (b.y() - a.y());
+          const auto t = ((box.top + box.height) - a.y()) / (b.y() - a.y());
           return GlVertex{a.x() + t * (b.x() - a.x()), box.top + box.height};
       });
 }
@@ -149,6 +154,11 @@ void parseSvgWorld(SvgWorld &output, std::size_t recursionLevel, const pugi::xml
               "SVG is broken. Root object must be <svg> or <defs> or <clipPath>.");
         }
         params.singleNodeLoops = parser.parse(params.parentTrans);
+        // Effective transform of this leaf: ancestors' transforms composed with the leaf's
+        // own `transform` attribute. The shape parsers fold the own transform into geometry
+        // internally, so replicate it here to resolve clip masks later on.
+        params.worldTransform = params.parentTrans;
+        updateTransform(node, params.worldTransform);
         if (output.viewBox.has_value())
         {
             for (auto &loop : params.singleNodeLoops)
@@ -161,17 +171,22 @@ void parseSvgWorld(SvgWorld &output, std::size_t recursionLevel, const pugi::xml
     {
         const bool groupped = (parser.nodeName() == "g");
         const std::string parentId(node.attribute("id").as_string());
+
+        // Combined parents' transformation.
+        RecursionParameters childrenParams{params.parentTrans};
+        updateTransform(node, childrenParams.parentTrans);
+
         if (groupped)
         {
             // Result will have group with multiply results.
             SvgGroup g{parentId, {}, {}};
             g.setAttributes(node);
+            // User space of this group: ancestors' transforms composed with its own `transform`.
+            // Clip masks referenced by the group itself resolve in this space (SVG 1.1:
+            // clipPathUnits="userSpaceOnUse").
+            g.worldTransform = childrenParams.parentTrans;
             output.scene.emplace_back(std::move(g));
         }
-
-        // Combined parents' transformation.
-        RecursionParameters childrenParams{params.parentTrans};
-        updateTransform(node, childrenParams.parentTrans);
 
         bool hadDef = false; // strings optimization
         bool hadClipPath = false;
@@ -222,6 +237,7 @@ void parseSvgWorld(SvgWorld &output, std::size_t recursionLevel, const pugi::xml
             {
                 ParsedSvgElement tess;
                 tess.setAttributes(childNode);
+                tess.worldTransform = childrenParams.worldTransform;
                 if (!groupped)
                 {
                     // <svg><rect/></svg> case.
@@ -236,7 +252,7 @@ void parseSvgWorld(SvgWorld &output, std::size_t recursionLevel, const pugi::xml
 
                 // This is to ensure debuger lies and code is ok, debugger reports variant as not
                 // set.
-                auto *loops = std::get_if<Loops>(&output.scene.back().elements.back().data);
+                const auto *loops = std::get_if<Loops>(&output.scene.back().elements.back().data);
                 if (!loops || loops->size() != providedLoopsSize) [[unlikely]]
                 {
                     throw std::runtime_error("Missed data!");
@@ -305,9 +321,10 @@ std::vector<SvgGroup> restoreGroups(std::vector<Loops> islands)
     return groups;
 }
 
-template <typename taCallable>
+template <typename taClipIdProvider, typename taMaskSpaceProvider>
 SvgGroup clipGroupElements(const ClipRegistry &clips, const SvgGroup &original_group,
-                           const taCallable &clipIdProvider)
+                           const taClipIdProvider &clipIdProvider,
+                           const taMaskSpaceProvider &maskSpaceProvider)
 {
     SvgGroup processed_group = original_group.cloneNoElements();
 
@@ -334,8 +351,22 @@ SvgGroup clipGroupElements(const ClipRegistry &clips, const SvgGroup &original_g
                 throw std::runtime_error(
                   "Not possible happened: there are no loops when we need it.");
             }
+            // Masks are cached in raw <defs> space; bring them into the user space of the
+            // element (or of its group) that references the clipPath before intersecting.
+            auto mask_islands = *mask;
+            const auto mask_space = maskSpaceProvider(element);
+            for (auto &island : mask_islands)
+            {
+                for (auto &ring : island)
+                {
+                    for (auto &vertex : ring)
+                    {
+                        vertex.translate(mask_space);
+                    }
+                }
+            }
             // Выполняем пересечение. Результат - std::vector<Loops>
-            auto result_islands = geometry_engine::intersectWithMasks(*subject, *mask);
+            auto result_islands = geometry_engine::intersectWithMasks(*subject, mask_islands);
             if (result_islands.empty())
             {
                 // Объект полностью отсечен — ничего не добавляем в группу
@@ -399,7 +430,7 @@ SvgWorld loadSvgWorld(std::istream &src, bool clipByViewBox)
             viewBox_raw && *viewBox_raw != '\0')
         {
             std::istringstream ss(viewBox_raw);
-            if (float x, y, w, h; ss >> x >> y >> w >> h)
+            if (float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f; ss >> x >> y >> w >> h)
             {
                 world.viewBox = SvgViewBox{
                   .left = x,
@@ -460,19 +491,30 @@ void clipByDefsTransformer(SvgWorld &world)
 
     std::vector<SvgGroup> new_scene;
 
-    for (auto &original_group : world.scene)
+    for (const auto &original_group : world.scene)
     {
-        // Apply clipping defined for each element.
-        SvgGroup processed_group = clipGroupElements(clips, original_group, [](auto &element) {
-            return getClipPathId(element);
-        });
+        // Apply clipping defined for each element. Element clips resolve in the element's own
+        // user space (ancestors' transforms composed with its `transform`).
+        SvgGroup processed_group = clipGroupElements(
+          clips, original_group,
+          [](auto &element) {
+              return getClipPathId(element);
+          },
+          [](const auto &element) {
+              return element.worldTransform;
+          });
         if (!processed_group.elements.empty())
         {
-            // Now apply group wide clipping.
-            processed_group = clipGroupElements(clips, processed_group,
-                                                [id = getClipPathId(processed_group)](auto &) {
-                                                    return id;
-                                                });
+            // Now apply group wide clipping. Group clips resolve in the group's own user space,
+            // not in each child's space (children may carry additional own transforms).
+            processed_group = clipGroupElements(
+              clips, processed_group,
+              [id = getClipPathId(processed_group)](auto &) {
+                  return id;
+              },
+              [trans = processed_group.worldTransform](const auto &) {
+                  return trans;
+              });
         }
         if (!processed_group.elements.empty())
         {

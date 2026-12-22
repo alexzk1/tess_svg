@@ -156,6 +156,29 @@ add_test(NAME IntegrationTest_Bezier
          COMMAND bash ${TEST_SCRIPT} $<TARGET_FILE:${PROJECT_NAME}>
                  ${INPUT_SVG} ${EXPECTED_JSON})
 
+# IntegrationTest_ClipTransform
+# Transformed clip-path regression (issue/tess_svg_clip_transform_bug.md): the clipPath
+# contents must be resolved in the user space of the referencing element (ancestors'
+# transforms included), so the clipped rect is cut by [110..150]x[90..130], not by the
+# raw clip rect.
+set(INPUT_SVG "${CMAKE_CURRENT_SOURCE_DIR}/test_data/clip_transform_minimal.svg")
+set(EXPECTED_JSON "${CMAKE_CURRENT_SOURCE_DIR}/test_data/clip_transform_minimal.json")
+add_test(NAME IntegrationTest_ClipTransform
+         COMMAND bash ${TEST_SCRIPT} $<TARGET_FILE:${PROJECT_NAME}>
+                 ${INPUT_SVG} ${EXPECTED_JSON})
+
+# IntegrationTest_ClipTransform_AddNoise
+# Transformed clip + noise: 300 circles clipped by the plate diamond inside
+# translate(60,40). Expected result is the shape-only exterior contour (translated
+# diamond); no noise polygon may leak outside it.
+set(INPUT_SVG
+    "${CMAKE_CURRENT_SOURCE_DIR}/test_data/clip_bug_b_addnoise_transformed.svg")
+set(EXPECTED_JSON
+    "${CMAKE_CURRENT_SOURCE_DIR}/test_data/clip_bug_b_addnoise_transformed.json")
+add_test(NAME IntegrationTest_ClipTransform_AddNoise
+         COMMAND bash ${TEST_SCRIPT} $<TARGET_FILE:${PROJECT_NAME}>
+                 ${INPUT_SVG} ${EXPECTED_JSON})
+
 # GTests.
 
 if(BUILD_TESTS)

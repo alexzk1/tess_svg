@@ -103,6 +103,13 @@ struct ParsedSvgElement
 
     /// @brief Current geometrical data of this object.
     GeometricalData data{std::monostate{}};
+
+    /// @brief Effective transform of this element in World space: ancestors' transforms composed
+    /// with the element's own `transform` attribute. Geometry in @ref data lives in World space;
+    /// clip masks referenced by this element must be transformed by it as well (SVG 1.1:
+    /// clipPathUnits="userSpaceOnUse" resolves clip contents in the user space of the element
+    /// referencing the clipPath).
+    GlVertex::trans_matrix_t worldTransform = GlVertex::getIdentity();
 };
 
 static_assert(HasAttributesMap<ParsedSvgElement>);
@@ -153,13 +160,17 @@ struct SvgGroup
     [[nodiscard]]
     SvgGroup cloneNoElements() const
     {
-        return {id_, {}, attributes};
+        return {id_, {}, attributes, worldTransform};
     }
 
     std::string id_;
     ParsedSvgElements elements;
     /// @brief name=value attributes from original element `g` in SVG.
     std::map<std::string, std::string> attributes;
+    /// @brief User space of this group in World coordinates: ancestors' transforms composed with
+    /// the group's own `transform` attribute. Clip masks referenced by the group itself (or from
+    /// inside it) resolve in this space, not in each child element's space.
+    GlVertex::trans_matrix_t worldTransform = GlVertex::getIdentity();
 };
 
 static_assert(HasAttributesMap<SvgGroup>);

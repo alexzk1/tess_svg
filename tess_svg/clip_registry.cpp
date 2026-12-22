@@ -17,7 +17,7 @@ ClipRegistry::ClipRegistry(const std::vector<SvgGroup> &defs)
 
 std::optional<std::vector<Loops>> ClipRegistry::findClipperById(const std::string &id) const
 {
-    auto it = cache_.find(id);
+    const auto it = cache_.find(id);
     if (it != cache_.end())
     {
         return it->second;

@@ -188,17 +188,15 @@ void parseSvgWorld(SvgWorld &output, std::size_t recursionLevel, const pugi::xml
             output.scene.emplace_back(std::move(g));
         }
 
-        bool hadDef = false; // strings optimization
-        bool hadClipPath = false;
         for (pugi::xml_node childNode = node.first_child(); childNode;
              childNode = childNode.next_sibling())
         {
             // Note, it will try to parse <defs><defs></defs></defs> too, however nested one is
             // invalid and will be lost any way.
-            if (!hadDef && NodeParser::nodeName(childNode) == "defs") [[unlikely]]
+            if (NodeParser::nodeName(childNode) == "defs") [[unlikely]]
             {
-                // 1 <defs> per 1 <svg> is expected.
-                hadDef = true;
+                // Any number of <defs> siblings per node is valid SVG; each one contributes its
+                // contents to world.defs and none of them renders.
                 SvgWorld tmp;
                 RecursionParameters defsRecursion{};
                 // Passing <defs> node itself as it would be <svg>.
@@ -207,16 +205,16 @@ void parseSvgWorld(SvgWorld &output, std::size_t recursionLevel, const pugi::xml
                 appendVectors(output.defs, std::move(tmp.scene));
                 continue;
             }
-            if (!hadClipPath && NodeParser::nodeName(childNode) == "clippath") [[unlikely]]
+            if (NodeParser::nodeName(childNode) == "clippath") [[unlikely]]
             {
-                // 1 <clipPath> per 1 <svg> is expected.
-                hadClipPath = true;
+                // Any number of <clipPath> siblings per node is valid SVG; each one keeps its
+                // own id so that every url(#...) reference resolves.
                 SvgWorld tmp;
                 RecursionParameters defsRecursion{};
                 parseSvgWorld(tmp, kDefsRecursionZero, childNode, defsRecursion);
                 // Fix Id of clipPath
                 const std::string clipPathId = childNode.attribute("id").as_string();
-                if (!clipPathId.empty())
+                if (!clipPathId.empty() && !tmp.scene.empty())
                 {
                     // Otherwise keep what was parsed, however it is not SVG standard.
                     tmp.scene.front().id_ = clipPathId;
@@ -410,7 +408,7 @@ SvgWorld loadSvgWorld(std::istream &src, bool clipByViewBox)
     SvgWorld world;
     pugi::xml_document doc;
 
-    auto svgTree = doc.load(src);
+    const auto svgTree = doc.load(src);
     if (svgTree.status != pugi::status_ok)
     {
         std::cerr << "Error parsing file, status: " << svgTree.status << ": "

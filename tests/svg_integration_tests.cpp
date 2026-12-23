@@ -1609,4 +1609,118 @@ TEST_F(SvgIntegrationTest, ClipTransformBugBAddNoiseTransformed)
     }
 }
 
+// --- Regression: multiple <clipPath> siblings inside one <defs>. --------------------------
+// issue/missing_clip_id.svg (ids auto-unique-1001..1005) used to trigger
+// "Missing clipping mask was requested": parseSvgWorld registered only the FIRST <clipPath>
+// child of a node ("1 <clipPath> per 1 <svg> is expected"), dropping every following sibling
+// from the registry; their shapes leaked into defs as anonymous groups.
+
+TEST_F(SvgIntegrationTest, MultipleClipPathsInDefsAreAllRegistered)
+{
+    const std::string svg = R"svg(
+<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50">
+  <defs>
+    <clipPath clipPathUnits="userSpaceOnUse" id="a">
+      <rect x="0" y="0" width="10" height="10" />
+    </clipPath>
+    <clipPath clipPathUnits="userSpaceOnUse" id="b">
+      <rect x="20" y="0" width="10" height="10" />
+    </clipPath>
+  </defs>
+  <g clip-path="url(#a)">
+    <circle cx="5" cy="5" r="2" />
+    <circle cx="25" cy="5" r="2" />
+  </g>
+  <g clip-path="url(#b)">
+    <circle cx="25" cy="5" r="2" />
+    <circle cx="5" cy="5" r="2" />
+  </g>
+</svg>)svg";
+
+    const auto pipeline = runClipToFinalPipeline(svg);
+
+    {
+        SCOPED_TRACE("Both clipped groups must survive: every <clipPath> in <defs> stays "
+                     "registered, not just the first one.");
+        SCOPED_TRACE(describeWorld(pipeline.afterClip));
+        ASSERT_EQ(pipeline.afterClip.scene.size(), 2u);
+
+        // Group #a keeps only the circle inside [0..10]x[0..10].
+        ASSERT_EQ(pipeline.afterClip.scene[0].elements.size(), 1u);
+        const auto boxA = bboxOf(collectGroupVerts(pipeline.afterClip.scene[0]));
+        ASSERT_TRUE(boxA.has_value());
+        EXPECT_NEAR(boxA->minX, 3.0, kGeomTol);
+        EXPECT_NEAR(boxA->maxX, 7.0, kGeomTol);
+        EXPECT_NEAR(boxA->minY, 3.0, kGeomTol);
+        EXPECT_NEAR(boxA->maxY, 7.0, kGeomTol);
+
+        // Group #b keeps only the circle inside [20..30]x[0..10].
+        ASSERT_EQ(pipeline.afterClip.scene[1].elements.size(), 1u);
+        const auto boxB = bboxOf(collectGroupVerts(pipeline.afterClip.scene[1]));
+        ASSERT_TRUE(boxB.has_value());
+        EXPECT_NEAR(boxB->minX, 23.0, kGeomTol);
+        EXPECT_NEAR(boxB->maxX, 27.0, kGeomTol);
+        EXPECT_NEAR(boxB->minY, 3.0, kGeomTol);
+        EXPECT_NEAR(boxB->maxY, 7.0, kGeomTol);
+    }
+}
+
+// --- Regression: multiple <defs> siblings per node. ----------------------------------------
+// Multiple <defs> blocks are valid SVG (no cardinality limit); the old "1 <defs> per <svg>"
+// guard parsed every following sibling as regular scene geometry, so its contents RENDERED
+// instead of staying in defs. The second block here also holds clipPath #b and a plain rect
+// that must never appear in the output.
+
+TEST_F(SvgIntegrationTest, MultipleDefsBlocksAreAllParsedAsDefs)
+{
+    const std::string svg = R"svg(
+<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50">
+  <defs>
+    <clipPath clipPathUnits="userSpaceOnUse" id="a">
+      <rect x="0" y="0" width="10" height="50" />
+    </clipPath>
+  </defs>
+  <defs>
+    <clipPath clipPathUnits="userSpaceOnUse" id="b">
+      <rect x="30" y="0" width="10" height="50" />
+    </clipPath>
+    <rect x="80" y="0" width="10" height="50" fill="#ff0000" />
+  </defs>
+  <g clip-path="url(#a)">
+    <rect x="0" y="0" width="100" height="50" />
+  </g>
+  <g clip-path="url(#b)">
+    <rect x="0" y="0" width="100" height="50" />
+  </g>
+</svg>)svg";
+
+    const auto pipeline = runClipToFinalPipeline(svg);
+
+    {
+        SCOPED_TRACE("Each clipped group survives against its own clipPath, including the one "
+                     "defined in the SECOND <defs> block.");
+        SCOPED_TRACE(describeWorld(pipeline.afterClip));
+        ASSERT_EQ(pipeline.afterClip.scene.size(), 2u);
+
+        const auto boxA = bboxOf(collectGroupVerts(pipeline.afterClip.scene[0]));
+        ASSERT_TRUE(boxA.has_value());
+        EXPECT_NEAR(boxA->minX, 0.0, kGeomTol);
+        EXPECT_NEAR(boxA->maxX, 10.0, kGeomTol) << "Clip #a region is x[0..10].";
+
+        const auto boxB = bboxOf(collectGroupVerts(pipeline.afterClip.scene[1]));
+        ASSERT_TRUE(boxB.has_value());
+        EXPECT_NEAR(boxB->minX, 30.0, kGeomTol) << "Clip #b region is x[30..40].";
+        EXPECT_NEAR(boxB->maxX, 40.0, kGeomTol);
+    }
+    {
+        SCOPED_TRACE("Final world: two 10x50 islands; the plain rect inside the second <defs> "
+                     "must NOT render (it would add area 500 and reach x=90).");
+        SCOPED_TRACE(describeWorld(pipeline.finalWorld));
+        EXPECT_NEAR(calculateTotalWorldArea(pipeline.finalWorld), 1000.0, 1e-2);
+        const auto box = bboxOf(collectVerts(pipeline.finalWorld));
+        ASSERT_TRUE(box.has_value());
+        EXPECT_NEAR(box->maxX, 40.0, kGeomTol) << "Defs contents rendered into the scene.";
+    }
+}
+
 } // namespace Test

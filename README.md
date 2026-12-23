@@ -1,43 +1,58 @@
-# TessSVG: Command-Line SVG Geometry Compiler
+# TessSVG: Surrounding Polygons from SVG
 
-TessSVG is a high-performance CLI tool that converts SVG paths into triangulated 2D geometry. 
-It bridges the gap between vector design tools (Inkscape, Adobe Illustrator) and game engines/physics solvers.
+TessSVG is a CLI tool that turns an SVG file into the surrounding polygon(s) of its shapes:
+closed vertex loops in world coordinates. Overlapping shapes are merged into one exterior
+contour and interior geometry (details, noise) is absorbed, so the result is ready for
+collision checks, hitboxes, navmesh data or any other geometry query.
 
 # 🛠 What it does
 
-It parses SVG files, applies all nested transformations, and exports the resulting coordinates into various formats. 
-It’s perfect for generating collision hitboxes, navmesh data, or static vertex buffers.
+It parses an SVG, applies all nested transformations, resolves clip paths, unions shapes into
+exterior contours and exports the coordinates as JSON (packed or pretty) or Lua.
 
 # 🚀 Key Features
 
-  -  Format Agnostic: Export to JSON (packed or pretty) or Lua.
+- Surrounding polygons: shapes are unioned into exterior contours; interior geometry never
+  leaks into the output. Each entity is one closed polyline.
 
-  -  Bezier Rasterization: Granular control over curve smoothness via --bparts.
+- Clip paths: `clip-path` / `<clipPath>` masks are resolved in the user space of the
+  referencing element (ancestor transforms included), so clipped noise stays inside its
+  shape. Any number of `<defs>` and `<clipPath>` siblings is supported.
 
-  -  Smart Tessellation: Handles holes, self-intersections, and complex nested groups.
+- ViewBox: content is clipped by the `viewBox` by default; `-V/--ignore-viewbox` disables it.
 
-  -  Physics-Ready: Automatically resolves complex SVG <path> data into simple primitive arrays.
-  
-# 📥 Installation & Usage
+- Curve rasterization: bezier curves are flattened with `--bflatness` (default 0.5),
+  circles and ellipses are sampled with `--epoints` (default 1024).
 
-## Basic Command
+- Formats: JSON packed (`-J`) or pretty (`-P`), Lua (`-l` with locals, `-L` without),
+  written to a file (`-o`) or stdout; input is read from stdin when `-i` is omitted.
+
+# 📥 Build & Usage
 
 ```
-./tess_svg --help
-
-./tess_svg -i sprite1.svg -o sprite1_polygon_data.json -J
+cmake -B build && cmake --build build
+./build/tess_svg -i sprite.svg -o sprite.json -J
 ```
+
+Each exported entity carries `vertexes: [x, y, ...]`; a group with several entities nests
+them under `contains`.
 
 ## ⚠️ Critical Note: Orientation
 
-Warning! Source SVG files must be designed assuming that the initial zero rotation (0°) of the Actor points to the right (--->).
+Warning! Source SVG files must be designed assuming that the initial zero rotation (0°) of
+the Actor points to the right (--->).
 
 # How it works
 
-1. Parsing: Uses pugixml to traverse the SVG DOM.
+1. Parsing: pugixml traverses the SVG DOM; shapes become vertex loops.
 
-2. Transforming: Recursively applies matrix, scale, rotate, and translate using Boost.uBLAS.
+2. Transforming: matrix, scale, rotate and translate are composed with Boost.uBLAS and
+   baked into world coordinates at parse time. Clip masks are transformed by the user space
+   of the element referencing them when applied.
 
-3. Tessellating: Employs GLU Tesselator to ensure polygons are manifold and hole-free.
+3. Clipping & union: Clipper2 intersects subjects with their clip masks and unions all
+   shapes into exterior contours.
 
-4. Exporting: Formats the resulting vertex arrays into the requested language/format.
+4. Finalizing: GLU Tesselator extracts the final contour polylines.
+
+5. Exporting: vertex arrays are formatted as JSON or Lua.

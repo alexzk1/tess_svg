@@ -15,6 +15,11 @@ exterior contours and exports the coordinates as JSON (packed or pretty) or Lua.
 - Surrounding polygons: shapes are unioned into exterior contours; interior geometry never
   leaks into the output. Each entity is one closed polyline.
 
+- Holes: voids inside a shape (e.g. a donut) are stitched into the outer contour with
+  zero-width bridges — one continuous loop, and because the bridge cancels out in every
+  Green's-theorem integral, the loop's area, centroid and moment stay exact, so downstream
+  mass / center-of-mass computation keeps honoring the hole instead of treating it as solid.
+
 - Clip paths: `clip-path` / `<clipPath>` masks are resolved in the user space of the
   referencing element (ancestor transforms included), so clipped noise stays inside its
   shape. Any number of `<defs>` and `<clipPath>` siblings is supported.
@@ -53,6 +58,8 @@ the Actor points to the right (--->).
 3. Clipping & union: Clipper2 intersects subjects with their clip masks and unions all
    shapes into exterior contours.
 
-4. Finalizing: GLU Tesselator extracts the final contour polylines.
+4. Finalizing: GLU Tesselator extracts the boundary contours; holes are stitched into their
+   solid rings with zero-width bridges (out-and-back slits), keeping one continuous loop per
+   entity with exact area/centroid integrals.
 
 5. Exporting: vertex arrays are formatted as JSON or Lua.

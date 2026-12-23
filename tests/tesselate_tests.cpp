@@ -6,9 +6,13 @@
 
 #include <pugixml.hpp>
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdlib>
+#include <numbers>
 #include <string>
+#include <utility>
 
 #include <gtest/gtest.h>
 
@@ -98,6 +102,170 @@ TEST_F(TesselationIntegrationTest, HoleTest)
           / 2.0);
     }
     EXPECT_NEAR(totalArea, 64.0, 1e-7);
+}
+
+// Regression: holes used to be concatenated into the outer ring with a raw jump edge, which
+// corrupted every Green's-theorem integral (area, centroid, inertia) computed downstream from the
+// vertex array. Holes must now be stitched into the outer contour with zero-width bridges.
+TEST_F(TesselationIntegrationTest, HoleIsBridgedIntoSingleContour)
+{
+    Tesselate tess;
+    Loops loops;
+
+    // Внешний квадрат (0,0) - (10,10), дырка (2,2) - (8,8) в обратном обходе.
+    const Polyline outer = {{0, 0}, {10, 0}, {10, 10}, {0, 10}};
+    const Polyline inner = {{2, 2}, {2, 8}, {8, 8}, {8, 2}};
+    loops.push_back(outer);
+    loops.push_back(inner);
+
+    const auto &result = tess.process(loops, TessMode::Contours);
+
+    // Один непрерывный контур: 4 внешние + 4 дырки + 2 вершины мостика (v и w продублированы).
+    EXPECT_EQ(result.size(), 10u);
+
+    // Мостик обходится дважды в противоположных направлениях и сокращается в интеграле Greenа:
+    // площадь точно равна кольцу 100 - 36 = 64 (сырая склейка давала искажённое значение).
+    EXPECT_NEAR(std::abs(calculatePolygonArea(result)), 64.0, 1e-7);
+
+    // Центроид остаётся в геометрическом центре (склейка колец его смещала).
+    const auto [cx, cy] = calculatePolygonCentroid(result);
+    EXPECT_NEAR(cx, 5.0, 1e-7);
+    EXPECT_NEAR(cy, 5.0, 1e-7);
+
+    // Никаких длинных разрывных рёбер: мостик соединяет ближайшие вершины колец (~2.83 здесь),
+    // поэтому каждое ребро короче стороны исходного квадрата (10).
+    double maxEdge = 0.0;
+    for (std::size_t i = 0; i < result.size(); ++i)
+    {
+        const auto &a = result[i];
+        const auto &b = result[(i + 1) % result.size()];
+        maxEdge = std::max(maxEdge, std::hypot(a.x() - b.x(), a.y() - b.y()));
+    }
+    EXPECT_LE(maxEdge, 10.0 + 1e-9);
+}
+
+// Две асимметричные дырки: центроид stitched-контура должен точно совпадать с центроидом
+// вычеатной области (площади и моменты сокращаются аналитически, без разрывов).
+TEST_F(TesselationIntegrationTest, TwoHolesAreBridgedWithExactCentroid)
+{
+    Tesselate tess;
+    Loops loops;
+
+    const Polyline outer = {{0, 0}, {10, 0}, {10, 10}, {0, 10}};
+    const Polyline holeA = {{1, 1}, {1, 5}, {5, 5}, {5, 1}}; // площадь 16, центроид (3,3)
+    const Polyline holeB = {{6, 6}, {6, 9}, {9, 9}, {9, 6}}; // площадь 9, центроид (7.5,7.5)
+    loops.push_back(outer);
+    loops.push_back(holeA);
+    loops.push_back(holeB);
+
+    const auto &result = tess.process(loops, TessMode::Contours);
+
+    // 4 внешние + (4+2) + (4+2) вершин.
+    EXPECT_EQ(result.size(), 16u);
+
+    // Точная площадь: 100 - 16 - 9 = 75.
+    EXPECT_NEAR(std::abs(calculatePolygonArea(result)), 75.0, 1e-7);
+
+    // Центроид вычеатной области: (100*(5,5) - 16*(3,3) - 9*(7.5,7.5)) / 75.
+    const double expected = (500.0 - 48.0 - 67.5) / 75.0; // 384.5 / 75 ≈ 5.12666...
+    const auto [cx, cy] = calculatePolygonCentroid(result);
+    EXPECT_NEAR(cx, expected, 1e-7);
+    EXPECT_NEAR(cy, expected, 1e-7);
+
+    // Мостики короткие: ни одно ребро не тянется через всю фигуру.
+    double maxEdge = 0.0;
+    for (std::size_t i = 0; i < result.size(); ++i)
+    {
+        const auto &a = result[i];
+        const auto &b = result[(i + 1) % result.size()];
+        maxEdge = std::max(maxEdge, std::hypot(a.x() - b.x(), a.y() - b.y()));
+    }
+    EXPECT_LE(maxEdge, 10.0 + 1e-9);
+}
+
+namespace {
+
+/// @brief Checks that a stitched contour keeps the exact Green's-theorem integrals of
+/// "10x10 square (area 100, centroid (5,5)) minus @p hole". The expected values are derived from
+/// the hole's own computed area/centroid, so the check is exact for holes of ANY shape. Also
+/// asserts the stitched loop has no long jump edges (bridges connect nearby ring vertices).
+void expectSubtractedIntegrals(const Polyline &result, const Polyline &hole,
+                               std::size_t expectedVertexCount)
+{
+    ASSERT_EQ(result.size(), expectedVertexCount);
+
+    const double holeArea = std::abs(TestUtils::calculatePolygonArea(hole));
+    const auto [hx, hy] = TestUtils::calculatePolygonCentroid(hole);
+    const double area = 100.0 - holeArea;
+
+    EXPECT_NEAR(std::abs(TestUtils::calculatePolygonArea(result)), area, 1e-6);
+
+    const auto [cx, cy] = TestUtils::calculatePolygonCentroid(result);
+    EXPECT_NEAR(cx, (500.0 - holeArea * hx) / area, 1e-6);
+    EXPECT_NEAR(cy, (500.0 - holeArea * hy) / area, 1e-6);
+
+    double maxEdge = 0.0;
+    for (std::size_t i = 0; i < result.size(); ++i)
+    {
+        const auto &a = result[i];
+        const auto &b = result[(i + 1) % result.size()];
+        maxEdge = std::max(maxEdge, std::hypot(a.x() - b.x(), a.y() - b.y()));
+    }
+    EXPECT_LE(maxEdge, 10.0 + 1e-9);
+}
+
+} // namespace
+
+// The bridge algorithm is shape-agnostic: containment resolves nesting, a straight slit connects
+// two ring vertices, and the out-and-back traversal cancels in every Green's-theorem integral
+// regardless of what the rings look like. These cover triangle, circle (polygonized) and
+// non-convex (L-shaped) holes.
+
+TEST_F(TesselationIntegrationTest, TriangularHoleIsBridgedWithExactIntegrals)
+{
+    Tesselate tess;
+    Loops loops;
+    const Polyline outer = {{0, 0}, {10, 0}, {10, 10}, {0, 10}};
+    const Polyline triangle = {{2, 2}, {5, 8}, {8, 2}}; // CW: a hole under NONZERO winding
+    loops.push_back(outer);
+    loops.push_back(triangle);
+
+    const auto &result = tess.process(loops, TessMode::Contours);
+    expectSubtractedIntegrals(result, triangle, 4 + 3 + 2);
+}
+
+TEST_F(TesselationIntegrationTest, CircularHoleIsBridgedWithExactIntegrals)
+{
+    Tesselate tess;
+    Loops loops;
+    const Polyline outer = {{0, 0}, {10, 0}, {10, 10}, {0, 10}};
+    Polyline circle; // 16-gon, r=2 centered at (5,5), CW for NONZERO winding
+    circle.reserve(16);
+    for (int k = 0; k < 16; ++k)
+    {
+        const double angle = -2.0 * std::numbers::pi_v<double> * k / 16.0;
+        circle.emplace_back(5.0 + 2.0 * std::cos(angle), 5.0 + 2.0 * std::sin(angle));
+    }
+    loops.push_back(outer);
+    loops.push_back(circle);
+
+    const auto &result = tess.process(loops, TessMode::Contours);
+    expectSubtractedIntegrals(result, circle, 4 + 16 + 2);
+}
+
+TEST_F(TesselationIntegrationTest, NonConvexHoleIsBridgedWithExactIntegrals)
+{
+    Tesselate tess;
+    Loops loops;
+    const Polyline outer = {{0, 0}, {10, 0}, {10, 10}, {0, 10}};
+    // L-shaped hole (concave): a bridge that would pierce the hole's own arms must be rejected
+    // in favor of an unblocked anchor pair.
+    const Polyline lShape = {{2, 2}, {2, 8}, {4, 8}, {4, 4}, {8, 4}, {8, 2}}; // CW
+    loops.push_back(outer);
+    loops.push_back(lShape);
+
+    const auto &result = tess.process(loops, TessMode::Contours);
+    expectSubtractedIntegrals(result, lShape, 4 + 6 + 2);
 }
 
 TEST_P(TesselationIntegrationTest, SelfIntersectionTest)

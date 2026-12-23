@@ -5,10 +5,12 @@
 #include "tess_svg/processing_data.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdlib>
 #include <numeric>
 #include <type_traits>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -51,6 +53,37 @@ class TestUtils
         }
 
         return area / 2.0;
+    }
+
+    /// @brief Geometric centroid (center of area) of a closed loop via Green's theorem.
+    /// Exact for any loop whose signed area is non-zero - including loops stitched from holes
+    /// with zero-width bridges, because the bridge traversals cancel in the moment integrals.
+    static std::pair<double, double> calculatePolygonCentroid(const Polyline &v)
+    {
+        if (v.size() < 3)
+        {
+            return {0.0, 0.0};
+        }
+
+        double area = 0.0;
+        double cx = 0.0;
+        double cy = 0.0;
+        const std::size_t n = v.size();
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            const auto &p1 = v[i];
+            const auto &p2 = v[(i + 1) % n];
+            const double cross = (p1.x() * p2.y()) - (p2.x() * p1.y());
+            area += cross;
+            cx += (p1.x() + p2.x()) * cross;
+            cy += (p1.y() + p2.y()) * cross;
+        }
+        area /= 2.0;
+        if (std::abs(area) < 1e-12)
+        {
+            return {0.0, 0.0};
+        }
+        return {cx / (6.0 * area), cy / (6.0 * area)};
     }
 
     static double calculateElementArea(const ParsedSvgElement &element)

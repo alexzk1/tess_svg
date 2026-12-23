@@ -31,10 +31,11 @@ extern float BEIZER_FLATNESS;      // NOLINT
 extern std::size_t ELLIPSE_POINTS; // NOLINT
 
 // Topological Simplification Note: To ensure compatibility with downstream processors (e.g., 2D
-// physics engines), internal holes are integrated into the exterior boundary during tessellation.
-// This avoids topological discontinuities caused by "bridges" and ensures that each object is
-// represented as a single, continuous vertex array. In this mode, disconnected voids are treated as
-// non-reachable features within the primary contour.
+// physics engines), internal holes are stitched into the exterior boundary during tessellation
+// with zero-width bridges. Each object is one continuous vertex array (weakly simple: the boundary
+// touches itself along each slit). Because every bridge is traversed out and back, all
+// Green's-theorem integrals (area, centroid, second moment) stay exact, so downstream mass/CoM
+// computation keeps honoring the holes instead of treating them as solid.
 
 namespace Test {
 
@@ -1721,6 +1722,73 @@ TEST_F(SvgIntegrationTest, MultipleDefsBlocksAreAllParsedAsDefs)
         ASSERT_TRUE(box.has_value());
         EXPECT_NEAR(box->maxX, 40.0, kGeomTol) << "Defs contents rendered into the scene.";
     }
+}
+
+// Regression: a donut (evenodd path with a hole) must come out of the full pipeline as one
+// stitched loop whose Green's-theorem integrals are exact. Raw concatenation of the rings used to
+// yield area 6300 and centroid (50, 64.07) for this shape instead of the true 8400 / (50, 50).
+TEST(SvgHoleStitchingTest, DonutKeepsExactAreaAndCentroidThroughFullPipeline)
+{
+    const std::string svg = R"svg(
+        <svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+          <path fill-rule="evenodd" d="M0,0 L100,0 L100,100 L0,100 Z M30,30 L70,30 L70,70 L30,70 Z"/>
+        </svg>)svg";
+
+    std::stringstream ss(svg);
+    // Mirror main.cpp: clip (no defs here, no-op) then union - the union pass is what resolves
+    // the evenodd hole topology into an island with a hole ring.
+    const auto world = SvgWorldTransformers()
+                         .addTransformer(&clipByDefsTransformer)
+                         .addTransformer(&unionElementsTransformer)
+                         .buildSurroundingPolygons(loadSvgWorld(ss));
+
+    // One island -> one group -> one entity -> one loop.
+    ASSERT_EQ(world.scene.size(), 1u);
+    ASSERT_EQ(world.scene[0].elements.size(), 1u);
+    const auto *loop = std::get_if<Polyline>(&world.scene[0].elements[0].data);
+    ASSERT_TRUE(loop) << "Finalized element must be a single Polyline.";
+
+    // 4 outer + 4 hole + 2 bridge vertices (the slit duplicates its endpoints v and w).
+    EXPECT_EQ(loop->size(), 10u);
+
+    // Exact annulus area and centroid: the bridge cancels in every Green's-theorem integral, so
+    // downstream mass/CoM computed from this loop stays correct.
+    EXPECT_NEAR(std::abs(TestUtils::calculatePolygonArea(*loop)), 8400.0, 1e-6)
+      << "True donut area is 100^2 - 40^2 = 8400.";
+    const auto [cx, cy] = TestUtils::calculatePolygonCentroid(*loop);
+    EXPECT_NEAR(cx, 50.0, 1e-6);
+    EXPECT_NEAR(cy, 50.0, 1e-6);
+}
+
+// A circular hole (arc subpath under evenodd) must survive rasterization + union + stitching with
+// exact annulus integrals: area = 100^2 - pi*20^2, centroid at the circle's center.
+TEST(SvgHoleStitchingTest, CircularHoleKeepsExactIntegralsThroughFullPipeline)
+{
+    const std::string svg = R"svg(
+        <svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+          <path fill-rule="evenodd" d="M0,0 L100,0 L100,100 L0,100 Z M30,50 a20,20 0 1,0 40,0 a20,20 0 1,0 -40,0 Z"/>
+        </svg>)svg";
+
+    std::stringstream ss(svg);
+    const auto world = SvgWorldTransformers()
+                         .addTransformer(&clipByDefsTransformer)
+                         .addTransformer(&unionElementsTransformer)
+                         .buildSurroundingPolygons(loadSvgWorld(ss));
+
+    ASSERT_EQ(world.scene.size(), 1u);
+    ASSERT_EQ(world.scene[0].elements.size(), 1u);
+    const auto *loop = std::get_if<Polyline>(&world.scene[0].elements[0].data);
+    ASSERT_TRUE(loop) << "Finalized element must be a single Polyline.";
+
+    // The circle is rasterized with ELLIPSE_POINTS samples (default 1024); the polygonal area
+    // deficit is ~0.01, so tight tolerances hold.
+    const double exactArea = 100.0 * 100.0 - std::numbers::pi_v<double> * 20.0 * 20.0;
+    EXPECT_NEAR(std::abs(TestUtils::calculatePolygonArea(*loop)), exactArea, 1.0);
+
+    // Square and circle share the center (50,50), so the stitched centroid stays there too.
+    const auto [cx, cy] = TestUtils::calculatePolygonCentroid(*loop);
+    EXPECT_NEAR(cx, 50.0, 0.1);
+    EXPECT_NEAR(cy, 50.0, 0.1);
 }
 
 } // namespace Test

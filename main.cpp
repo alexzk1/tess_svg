@@ -84,10 +84,11 @@ int main(const int ac, const char *const *av)
               << "Warning! Source svg (image) files must assume that initial zero rotation of "
                  "Actor points to right --->>!!!!\n";
             std::cerr << "Note: output geometry is simplified to represent the primary exterior "
-                         "boundary. Internal voids are resolved into the main contour to ensure "
-                         "compatibility "
-                         "with standard 2D physics engines and rendering primitives that require "
-                         "single-polygon "
+                         "boundary. Internal voids are stitched into the main contour with "
+                         "zero-width bridges, so each entity is a single continuous loop whose "
+                         "area and centroid stay exact (holes are not treated as solid) for "
+                         "downstream mass/CoM computation, while staying compatible with 2D "
+                         "physics engines and rendering primitives that require single-polygon "
                          "continuity.\n"
                       << std::endl;
             return (error_opts) ? 1 : 0;

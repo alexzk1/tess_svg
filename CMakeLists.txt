@@ -116,6 +116,13 @@ add_test(NAME IntegrationTest_HoleSquare
          COMMAND bash ${TEST_SCRIPT} $<TARGET_FILE:${PROJECT_NAME}>
                  ${INPUT_SVG} ${EXPECTED_JSON})
 
+# IntegrationTest_MaskDonut: a <mask> punching a circular hole through a shape.
+set(INPUT_SVG "${CMAKE_CURRENT_SOURCE_DIR}/test_data/mask_donut.svg")
+set(EXPECTED_JSON "${CMAKE_CURRENT_SOURCE_DIR}/test_data/mask_donut.json")
+add_test(NAME IntegrationTest_MaskDonut
+         COMMAND bash ${TEST_SCRIPT} $<TARGET_FILE:${PROJECT_NAME}>
+                 ${INPUT_SVG} ${EXPECTED_JSON})
+
 # IntegrationTest_Zeppelin
 set(INPUT_SVG "${CMAKE_CURRENT_SOURCE_DIR}/test_data/zeppelin_path.svg")
 set(EXPECTED_JSON

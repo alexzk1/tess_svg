@@ -342,4 +342,70 @@ TEST_F(GeometryEngineTest, IntersectWithTinyOverlap)
     EXPECT_NEAR(calculateTotalLoopsArea(result[0]), 0.2, 1e-4);
 }
 
+// 13. buildMaskRegion: a lone white paint is the region itself.
+TEST_F(GeometryEngineTest, MaskRegionSingleWhitePaint)
+{
+    const std::vector<geometry_engine::MaskPaint> paints = {
+      {createLoop({{0, 0}, {10, 0}, {10, 10}, {0, 10}}), true}};
+
+    const auto region = geometry_engine::buildMaskRegion(paints);
+    ASSERT_EQ(region.size(), 1u);
+    EXPECT_EQ(region.front().size(), 1u);
+    EXPECT_NEAR(calculateTotalLoopsArea(region.front()), 100.0, 1e-5);
+}
+
+// 14. buildMaskRegion: a black paint cut from the region punches a hole (the donut-mask case).
+TEST_F(GeometryEngineTest, MaskRegionBlackCutPunchesHole)
+{
+    const std::vector<geometry_engine::MaskPaint> paints = {
+      {createLoop({{0, 0}, {10, 0}, {10, 10}, {0, 10}}), true},  // white square, area 100
+      {createLoop({{2, 2}, {8, 2}, {8, 8}, {2, 8}}), false}};    // black square cut, area 36
+
+    const auto region = geometry_engine::buildMaskRegion(paints);
+    ASSERT_EQ(region.size(), 1u);
+    EXPECT_EQ(region.front().size(), 2u) << "Region must keep the hole as a second ring.";
+    EXPECT_NEAR(calculateTotalLoopsArea(region.front()), 64.0, 1e-5);
+}
+
+// 15. buildMaskRegion: document order decides overlapping paints (later wins), like compositing.
+TEST_F(GeometryEngineTest, MaskRegionPaintOrderIsRespected)
+{
+    const Loops outer = createLoop({{0, 0}, {10, 0}, {10, 10}, {0, 10}}); // area 100
+    const Loops inner = createLoop({{2, 2}, {8, 2}, {8, 8}, {2, 8}});     // area 36
+
+    // Black inner painted FIRST, white outer AFTER: the black cut happens while the region is
+    // still empty (nothing to cut), then white fills everything -> solid square, no hole.
+    const auto cutThenAdd = geometry_engine::buildMaskRegion(
+      std::vector<geometry_engine::MaskPaint>{{inner, false}, {outer, true}});
+    ASSERT_EQ(cutThenAdd.size(), 1u);
+    EXPECT_EQ(cutThenAdd.front().size(), 1u) << "Cut-then-add must not leave a hole.";
+    EXPECT_NEAR(calculateTotalLoopsArea(cutThenAdd.front()), 100.0, 1e-5);
+
+    // Reversed order (white add, then black cut): the classic donut with a hole.
+    const auto addThenCut = geometry_engine::buildMaskRegion(
+      std::vector<geometry_engine::MaskPaint>{{outer, true}, {inner, false}});
+    ASSERT_EQ(addThenCut.size(), 1u);
+    EXPECT_EQ(addThenCut.front().size(), 2u);
+    EXPECT_NEAR(calculateTotalLoopsArea(addThenCut.front()), 64.0, 1e-5);
+}
+
+// 16. buildMaskRegion: degenerate inputs produce an empty region ("mask hides everything"),
+// which callers must NOT confuse with "no mask" (intersectWithMasks treats empty clips as
+// identity).
+TEST_F(GeometryEngineTest, MaskRegionEmptyAndFullyCutAreEmpty)
+{
+    EXPECT_TRUE(geometry_engine::buildMaskRegion({}).empty());
+
+    // A lone black paint cuts from an empty region -> nothing remains.
+    const std::vector<geometry_engine::MaskPaint> onlyBlack = {
+      {createLoop({{0, 0}, {10, 0}, {10, 10}, {0, 10}}), false}};
+    EXPECT_TRUE(geometry_engine::buildMaskRegion(onlyBlack).empty());
+
+    // White region fully covered by a larger black paint -> empty.
+    const std::vector<geometry_engine::MaskPaint> covered = {
+      {createLoop({{2, 2}, {8, 2}, {8, 8}, {2, 8}}), true},
+      {createLoop({{-1, -1}, {11, -1}, {11, 11}, {-1, 11}}), false}};
+    EXPECT_TRUE(geometry_engine::buildMaskRegion(covered).empty());
+}
+
 } // namespace Test

@@ -10,16 +10,21 @@
 #include "tess_svg/geometry_engine.hpp"
 #include "tess_svg/node_transform.hpp"
 #include "tess_svg/processing_data.hpp"
+#include "tess_svg/svg_color.hpp"
 #include "tess_svg/util_helpers.h"
 
+#include <algorithm>
+#include <cctype>
 #include <cstddef>
 #include <format>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -29,15 +34,174 @@ namespace {
 constexpr auto kDefsRecursionZero = std::numeric_limits<std::size_t>::max() / 2;
 
 template <HasAttributesMap taObject>
-std::optional<std::string> getClipPathId(const taObject &obj)
+std::optional<std::string> getUrlRefId(const taObject &obj, const std::string &attrName)
 {
-    const auto it = obj.attributes.find("clip-path");
+    const auto it = obj.attributes.find(attrName);
     if (it != obj.attributes.end() && it->second.find("url(#") != std::string::npos)
     {
         return ClipRegistry::extractIdFromUrl(it->second);
     }
     return std::nullopt;
 }
+
+template <HasAttributesMap taObject>
+std::optional<std::string> getClipPathId(const taObject &obj)
+{
+    return getUrlRefId(obj, "clip-path");
+}
+
+template <HasAttributesMap taObject>
+std::optional<std::string> getMaskPathId(const taObject &obj)
+{
+    return getUrlRefId(obj, "mask");
+}
+
+/// @brief Finds a `name:` declaration inside an inline `style="..."` attribute.
+/// @return Trimmed value of the LAST matching declaration (CSS cascade within the attribute),
+/// or std::nullopt when the attribute or the declaration is absent.
+std::optional<std::string> inlineStyleValue(const std::map<std::string, std::string> &attributes,
+                                            const std::string &name)
+{
+    const auto it = attributes.find("style");
+    if (it == attributes.end())
+    {
+        return std::nullopt;
+    }
+
+    static const auto trim = [](std::string s) {
+        static const auto notSpace = [](unsigned char c) {
+            return !std::isspace(c);
+        };
+        s.erase(s.begin(), std::find_if(s.begin(), s.end(), notSpace));
+        s.erase(std::find_if(s.rbegin(), s.rend(), notSpace).base(), s.end());
+        return s;
+    };
+
+    std::optional<std::string> found;
+    std::size_t pos = 0;
+    while (pos < it->second.size())
+    {
+        const auto semi = it->second.find(';', pos);
+        const std::string declaration =
+          it->second.substr(pos, (semi == std::string::npos) ? std::string::npos : semi - pos);
+        const auto colon = declaration.find(':');
+        if (colon != std::string::npos && toLower(trim(declaration.substr(0, colon))) == name)
+        {
+            found = trim(declaration.substr(colon + 1));
+        }
+        if (semi == std::string::npos)
+        {
+            break;
+        }
+        pos = semi + 1;
+    }
+    return found;
+}
+
+/// @brief Accumulates the hard keep/cut paint operations of one <mask>, in document order.
+struct MaskPaintCollector
+{
+    std::vector<geometry_engine::MaskPaint> paints;
+    bool strokeIgnoredWarned = false;
+};
+
+/// @brief Resolves the effective (luminance x opacity) of a mask shape's fill into a paint op.
+/// Soft paints (non pure-black/white or partial opacity) are thresholded at 50% effective
+/// luminance and reported on stderr, as they cannot be represented exactly by polygons.
+void collectMaskPaints(const ParsedSvgElement &element, MaskPaintCollector &collector)
+{
+    // Strokes are ignored: shape parsers produce fill geometry only, so a stroked mask paint
+    // cannot be reduced to its true footprint. Warn once per mask.
+    const auto strokeIt = element.attributes.find("stroke");
+    if (strokeIt != element.attributes.end() && !svg_color::isNonePaint(strokeIt->second)
+        && !collector.strokeIgnoredWarned)
+    {
+        collector.strokeIgnoredWarned = true;
+        std::cerr << "Warning: stroke inside a <mask> is ignored (fill geometry only), element '"
+                  << element.id() << "'.\n";
+    }
+
+    // `style` declarations override presentation attributes (CSS cascade).
+    std::optional<std::string> fillValue = inlineStyleValue(element.attributes, "fill");
+    if (!fillValue)
+    {
+        if (const auto it = element.attributes.find("fill"); it != element.attributes.end())
+        {
+            fillValue = it->second;
+        }
+    }
+
+    double alpha = 1.0;
+    if (const auto styleOpacity = inlineStyleValue(element.attributes, "opacity"); styleOpacity)
+    {
+        alpha *= svg_color::parseOpacity(*styleOpacity);
+    }
+    else if (const auto it = element.attributes.find("opacity"); it != element.attributes.end())
+    {
+        alpha *= svg_color::parseOpacity(it->second);
+    }
+    if (const auto styleFillOpacity = inlineStyleValue(element.attributes, "fill-opacity");
+        styleFillOpacity)
+    {
+        alpha *= svg_color::parseOpacity(*styleFillOpacity);
+    }
+    else if (const auto it = element.attributes.find("fill-opacity");
+             it != element.attributes.end())
+    {
+        alpha *= svg_color::parseOpacity(it->second);
+    }
+
+    // Missing `fill` defaults to black per SVG spec -> a hard cut. fill="none" paints nothing.
+    double luminance = 0.0;
+    if (fillValue)
+    {
+        if (svg_color::isNonePaint(*fillValue))
+        {
+            return;
+        }
+        const auto parsed = svg_color::parseSolidLuminance(*fillValue);
+        if (!parsed)
+        {
+            std::cerr << "Warning: unresolvable fill '" << *fillValue << "' on mask element '"
+                      << element.id()
+                      << "' (gradient/pattern/unknown color); the paint is skipped.\n";
+            return;
+        }
+        luminance = *parsed;
+    }
+
+    const double effective = luminance * alpha;
+    const bool hard = (alpha >= 1.0) && (luminance <= 0.0 || luminance >= 1.0);
+    if (auto geometry = getLoopsFromElement(element); geometry)
+    {
+        const bool adds = hard ? (luminance >= 1.0) : [&effective, &element]() {
+            const bool adds = (effective >= 0.5);
+            std::cerr << "Warning: soft mask paint on element '" << element.id() << "' (effective "
+                      << "luminance " << effective << ") thresholded at 50% -> "
+                      << (adds ? "keep" : "cut") << ".\n";
+            return adds;
+        }();
+        collector.paints.push_back(geometry_engine::MaskPaint{std::move(*geometry), adds});
+    }
+}
+
+/// @brief id -> reduced mask region lookup. Mirrors ClipRegistry::findClipperById so that
+/// clipGroupElements resolves masks with the same flow as clip paths.
+struct MaskLookup
+{
+    const std::unordered_map<std::string, std::vector<Loops>> &masks;
+
+    [[nodiscard]]
+    std::optional<std::vector<Loops>> findClipperById(const std::string &id) const
+    {
+        const auto it = masks.find(id);
+        if (it != masks.end())
+        {
+            return it->second;
+        }
+        return std::nullopt;
+    }
+};
 
 struct RecursionParameters
 {
@@ -203,6 +367,12 @@ void parseSvgWorld(SvgWorld &output, std::size_t recursionLevel, const pugi::xml
                 parseSvgWorld(tmp, kDefsRecursionZero, childNode, defsRecursion);
                 // Treating <defs> as new <svg> in terms of geometry elements.
                 appendVectors(output.defs, std::move(tmp.scene));
+                // <mask> children of <defs> landed in the temporary world's mask map - move them
+                // to the outer world, otherwise they would be silently dropped.
+                for (auto &maskEntry : tmp.masks)
+                {
+                    output.masks.insert_or_assign(maskEntry.first, std::move(maskEntry.second));
+                }
                 continue;
             }
             if (NodeParser::nodeName(childNode) == "clippath") [[unlikely]]
@@ -212,12 +382,27 @@ void parseSvgWorld(SvgWorld &output, std::size_t recursionLevel, const pugi::xml
                 SvgWorld tmp;
                 RecursionParameters defsRecursion{};
                 parseSvgWorld(tmp, kDefsRecursionZero, childNode, defsRecursion);
+                // Any <mask> nested inside the clipPath resolves into the outer world too.
+                for (auto &maskEntry : tmp.masks)
+                {
+                    output.masks.insert_or_assign(maskEntry.first, std::move(maskEntry.second));
+                }
                 // Fix Id of clipPath
                 const std::string clipPathId = childNode.attribute("id").as_string();
                 if (!clipPathId.empty() && !tmp.scene.empty())
                 {
-                    // Otherwise keep what was parsed, however it is not SVG standard.
-                    tmp.scene.front().id_ = clipPathId;
+                    // A clipPath with several shapes must clip by their UNION: merge all parsed
+                    // shape groups into ONE group carrying the clipPath id. Previously only the
+                    // first shape's group got the id, so the remaining shapes were cached under
+                    // their own names and silently never resolved.
+                    SvgGroup merged;
+                    merged.id_ = clipPathId;
+                    for (auto &group : tmp.scene)
+                    {
+                        appendVectors(merged.elements, std::move(group.elements));
+                    }
+                    tmp.scene.clear();
+                    tmp.scene.emplace_back(std::move(merged));
                 }
 
                 if (recursionLevel >= kDefsRecursionZero) [[unlikely]]
@@ -226,6 +411,36 @@ void parseSvgWorld(SvgWorld &output, std::size_t recursionLevel, const pugi::xml
                     appendVectors(output.scene, tmp.scene);
                 }
                 appendVectors(output.defs, std::move(tmp.scene));
+                continue;
+            }
+            if (NodeParser::nodeName(childNode) == "mask") [[unlikely]]
+            {
+                // <mask> never renders: its contents are reduced to a polygonal region (hard
+                // black/white paints are exact; soft ones are thresholded at 50% with a warning)
+                // and resolved against the elements/groups referencing it by mask="url(#id)" -
+                // the same flow as clip paths. This also covers <mask> OUTSIDE <defs> (valid
+                // SVG), whose contents used to leak into the scene as phantom geometry.
+                SvgWorld tmp;
+                RecursionParameters defsRecursion{};
+                parseSvgWorld(tmp, kDefsRecursionZero, childNode, defsRecursion);
+
+                const std::string maskId = childNode.attribute("id").as_string();
+                if (maskId.empty())
+                {
+                    std::cerr << "Warning: <mask> without id cannot be referenced; its contents "
+                                 "are ignored.\n";
+                    continue;
+                }
+
+                MaskPaintCollector collector;
+                for (const auto &group : tmp.scene)
+                {
+                    for (const auto &element : group.elements)
+                    {
+                        collectMaskPaints(element, collector);
+                    }
+                }
+                output.masks[maskId] = geometry_engine::buildMaskRegion(collector.paints);
                 continue;
             }
             childrenParams.singleNodeLoops.clear();
@@ -319,10 +534,11 @@ std::vector<SvgGroup> restoreGroups(std::vector<Loops> islands)
     return groups;
 }
 
-template <typename taClipIdProvider, typename taMaskSpaceProvider>
-SvgGroup clipGroupElements(const ClipRegistry &clips, const SvgGroup &original_group,
+template <typename taRegistry, typename taClipIdProvider, typename taMaskSpaceProvider>
+SvgGroup clipGroupElements(const taRegistry &clips, const SvgGroup &original_group,
                            const taClipIdProvider &clipIdProvider,
-                           const taMaskSpaceProvider &maskSpaceProvider)
+                           const taMaskSpaceProvider &maskSpaceProvider,
+                           bool dropOnEmptyRegion = false)
 {
     SvgGroup processed_group = original_group.cloneNoElements();
 
@@ -342,6 +558,13 @@ SvgGroup clipGroupElements(const ClipRegistry &clips, const SvgGroup &original_g
             if (!mask) [[unlikely]]
             {
                 throw std::runtime_error("Missing clipping mask was requested: " + *id);
+            }
+            // A defined-but-empty region hides the element completely (e.g. an all-black <mask>).
+            // intersectWithMasks treats an empty clip list as identity, so this must short-circuit
+            // here instead of flowing into the intersection below.
+            if (mask->empty() && dropOnEmptyRegion) [[unlikely]]
+            {
+                continue;
             }
             const auto subject = getLoopsFromElement(element);
             if (!subject) [[unlikely]]
@@ -468,6 +691,7 @@ SvgWorld SvgWorldTransformers::buildSurroundingPolygons(SvgWorld world)
 
     finalizeGroupsContours(world.scene);
     world.defs.clear(); // Note, it is a copy!
+    world.masks.clear();
     return world;
 }
 
@@ -513,6 +737,54 @@ void clipByDefsTransformer(SvgWorld &world)
               [trans = processed_group.worldTransform](const auto &) {
                   return trans;
               });
+        }
+        if (!processed_group.elements.empty())
+        {
+            new_scene.push_back(std::move(processed_group));
+        }
+    }
+    world.scene = std::move(new_scene);
+}
+
+void maskElementsTransformer(SvgWorld &world)
+{
+    if (world.masks.empty()) [[likely]]
+    {
+        // Nothing to do, no <mask> was defined in SVG.
+        return;
+    }
+
+    const MaskLookup masks{world.masks};
+    std::vector<SvgGroup> new_scene;
+
+    for (const auto &original_group : world.scene)
+    {
+        // Apply the mask referenced by each element. Mask regions resolve in the element's own
+        // user space (ancestors' transforms composed with its `transform`), like clip paths.
+        // Intersection distributes over union, so masking element-by-element then unioning later
+        // equals masking the whole rendered group at once.
+        SvgGroup processed_group = clipGroupElements(
+          masks, original_group,
+          [](auto &element) {
+              return getMaskPathId(element);
+          },
+          [](const auto &element) {
+              return element.worldTransform;
+          },
+          /*dropOnEmptyRegion=*/true);
+        if (!processed_group.elements.empty())
+        {
+            // Now apply the group-wide mask: it resolves in the group's own user space, not in
+            // each child's space (children may carry additional own transforms).
+            processed_group = clipGroupElements(
+              masks, processed_group,
+              [id = getMaskPathId(processed_group)](auto &) {
+                  return id;
+              },
+              [trans = processed_group.worldTransform](const auto &) {
+                  return trans;
+              },
+              /*dropOnEmptyRegion=*/true);
         }
         if (!processed_group.elements.empty())
         {

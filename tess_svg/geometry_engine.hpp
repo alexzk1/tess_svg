@@ -28,4 +28,26 @@ Loops resolveEvenOddInternalTopology(Loops raw_loops);
  */
 [[nodiscard]]
 std::vector<Loops> intersectWithMasks(const Loops &subject, const std::vector<Loops> &masks);
+
+/// @brief One paint operation inside an SVG <mask>, already reduced to a hard keep/cut decision.
+struct MaskPaint
+{
+    /// @brief Rings of the painted shape (in the mask's definition space).
+    Loops geometry;
+    /// @brief true = white paint (union into the region), false = black paint (cut from it).
+    bool adds = true;
+};
+
+/**
+ * @brief Reduces sequentially painted mask shapes to a clean island set, honoring document order:
+ * a white paint unions into the region, a black paint cuts from it (later paints overwrite earlier
+ * ones, exactly like SVG compositing of a luminance mask built from hard black/white shapes).
+ *
+ * @param paints Paint operations in document order.
+ * @return Clean islands (outer ring + holes per island). Empty when there is nothing to paint or
+ * the region was fully cut away - callers must treat an empty result as "mask hides everything",
+ * NOT as "no mask" (intersectWithMasks treats an empty clip list as identity).
+ */
+[[nodiscard]]
+std::vector<Loops> buildMaskRegion(const std::vector<MaskPaint> &paints);
 } // namespace geometry_engine

@@ -90,6 +90,11 @@ int main(const int ac, const char *const *av)
                          "downstream mass/CoM computation, while staying compatible with 2D "
                          "physics engines and rendering primitives that require single-polygon "
                          "continuity.\n"
+                      << "Note: <mask> references (mask=\"url(#id)\") are resolved geometrically: "
+                         "hard black/white paints are exact (white keeps, black cuts - including "
+                         "holes punched by the mask), soft paints (grays, partial opacity) are "
+                         "thresholded at 50% effective luminance with a warning, strokes inside "
+                         "masks are ignored.\n"
                       << std::endl;
             return (error_opts) ? 1 : 0;
         }
@@ -119,9 +124,10 @@ int main(const int ac, const char *const *av)
 
         SvgWorldTransformers transBuilder;
 
-        // Clip, then Union - order is important, as objects could have dedicated personal clip
-        // information which is lost on Union.
+        // Clip, then Mask, then Union - order is important, as objects could have dedicated
+        // personal clip/mask information which is lost on Union.
         transBuilder.addTransformer(&clipByDefsTransformer)
+          .addTransformer(&maskElementsTransformer)
           .addTransformer(&unionElementsTransformer);
 
         const SvgWorld test(

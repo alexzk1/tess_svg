@@ -7,8 +7,8 @@ collision checks, hitboxes, navmesh data or any other geometry query.
 
 # 🛠 What it does
 
-It parses an SVG, applies all nested transformations, resolves clip paths, unions shapes into
-exterior contours and exports the coordinates as JSON (packed or pretty) or Lua.
+It parses an SVG, applies all nested transformations, resolves clip paths and masks, unions
+shapes into exterior contours and exports the coordinates as JSON (packed or pretty) or Lua.
 
 # 🚀 Key Features
 
@@ -22,7 +22,16 @@ exterior contours and exports the coordinates as JSON (packed or pretty) or Lua.
 
 - Clip paths: `clip-path` / `<clipPath>` masks are resolved in the user space of the
   referencing element (ancestor transforms included), so clipped noise stays inside its
-  shape. Any number of `<defs>` and `<clipPath>` siblings is supported.
+  shape. Any number of `<defs>` and `<clipPath>` siblings is supported; a `<clipPath>` with
+  several shapes clips by their union.
+
+- Masks: `mask="url(#id)"` references are resolved geometrically. Hard black/white paints are
+  exact — white keeps, black cuts, including holes punched by the mask (which then get the same
+  zero-width-bridge stitching as any other void, so mass/CoM stay correct). Soft paints (grays,
+  partial opacity) cannot be polygonized exactly and are thresholded at 50% effective luminance
+  with a warning; unresolvable fills (gradients, patterns, other named colors) are skipped with a
+  warning; strokes inside masks are ignored (fill geometry only). Mask contents never render as
+  scene geometry, whether the `<mask>` sits in `<defs>` or at top level.
 
 - ViewBox: content is clipped by the `viewBox` by default; `-V/--ignore-viewbox` disables it.
 
@@ -55,8 +64,9 @@ the Actor points to the right (--->).
    baked into world coordinates at parse time. Clip masks are transformed by the user space
    of the element referencing them when applied.
 
-3. Clipping & union: Clipper2 intersects subjects with their clip masks and unions all
-   shapes into exterior contours.
+3. Clipping, masking & union: Clipper2 intersects subjects with their clip masks and with the
+   polygonal regions reduced from `<mask>` contents (hard paints exact, soft ones thresholded),
+   then unions all shapes into exterior contours.
 
 4. Finalizing: GLU Tesselator extracts the boundary contours; holes are stitched into their
    solid rings with zero-width bridges (out-and-back slits), keeping one continuous loop per

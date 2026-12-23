@@ -11,6 +11,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -183,6 +184,12 @@ struct SvgWorld
     std::vector<SvgGroup> scene;
     /// @brief <defs> geometrical objects.
     std::vector<SvgGroup> defs;
+    /// @brief <mask> contents reduced to polygonal regions: id -> islands (outer ring + holes),
+    /// still in the mask's definition space. Elements/groups referencing a mask by url(#id) are
+    /// intersected with these islands (transformed into the referencing element's user space) -
+    /// the same resolution flow as clip paths. Produced at parse time by SvgProcessor; masks never
+    /// render as scene geometry.
+    std::unordered_map<std::string, std::vector<Loops>> masks;
     /// @brief ViewBox contained into original SVG (if any).
     std::optional<SvgViewBox> viewBox{std::nullopt};
 
@@ -190,6 +197,7 @@ struct SvgWorld
     {
         scene.clear();
         defs.clear();
+        masks.clear();
         viewBox = std::nullopt;
     }
 };

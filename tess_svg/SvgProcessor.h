@@ -54,10 +54,20 @@ SvgWorld loadSvgWorld(std::istream &src, bool clipByViewBox = true);
 void unionElementsTransformer(SvgWorld &world);
 
 /**
- * @brief Applies masks from <defs> to the scene elements.
- * If a mask is a group, it will be automatically merged into a single contour before clipping.
+ * @brief Applies clip paths from <defs> to the scene elements.
+ * If a clipPath is a group, it will be automatically merged into a single contour before clipping.
  */
 void clipByDefsTransformer(SvgWorld &world);
+
+/**
+ * @brief Applies <mask> references (mask="url(#id)") to the scene elements and groups.
+ * Mask contents were reduced to polygonal regions at parse time (see SvgWorld::masks): hard
+ * black/white paints are exact, soft ones are thresholded at 50% effective luminance with a
+ * warning. Each referencing element is intersected with its mask region resolved in the
+ * element's (or its group's) user space; an empty region hides the element completely.
+ * Must run BEFORE unionElementsTransformer, as unions lose per-element mask information.
+ */
+void maskElementsTransformer(SvgWorld &world);
 
 /// @brief Extracts Loops out of @p element if any. Resolves EvenOdd winding if it had one.
 /// @param element Single ParsedSvgElement object.

@@ -184,6 +184,42 @@ std::vector<Loops> intersectWithMasks(const Loops &subject, const std::vector<Lo
     return result_islands;
 }
 
+std::vector<Loops> buildMaskRegion(const std::vector<MaskPaint> &paints)
+{
+    if (paints.empty())
+    {
+        return {};
+    }
+
+    // Sequential compositing, exactly like painting shapes into a luminance mask image: each
+    // white paint unions into the accumulating region, each black paint cuts from it, and later
+    // paints overwrite earlier ones. NonZero fill rule keeps island/hole windings consistent.
+    Clipper2Lib::PathsD region;
+    for (const auto &paint : paints)
+    {
+        const Clipper2Lib::PathsD shape = toPathsD(paint.geometry);
+        if (shape.empty())
+        {
+            continue;
+        }
+        region = paint.adds ? Clipper2Lib::Union(region, shape, Clipper2Lib::FillRule::NonZero,
+                                                 kPrecision)
+                            : Clipper2Lib::Difference(region, shape,
+                                                      Clipper2Lib::FillRule::NonZero, kPrecision);
+    }
+
+    // Final cleanup into clean islands (outer ring + holes) via a PolyTree pass.
+    Clipper2Lib::ClipperD clipper(kPrecision);
+    clipper.AddSubject(region);
+    Clipper2Lib::PolyTreeD polytree;
+    clipper.Execute(Clipper2Lib::ClipType::Union, Clipper2Lib::FillRule::NonZero, polytree);
+
+    std::vector<Loops> islands;
+    islands.reserve(polytree.Count() + 1u);
+    gatherIslands(polytree, islands);
+    return islands;
+}
+
 Loops resolveEvenOddInternalTopology(Loops raw_loops)
 {
     if (raw_loops.size() <= 1)

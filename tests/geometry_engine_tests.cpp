@@ -112,39 +112,30 @@ TEST_F(GeometryEngineTest, ComplexShapeUnion)
     EXPECT_EQ(result.front().size(), 1u);
 }
 
-// 5. Тест: Проверка правила EvenOdd и сохранения дырок (Donut shape)
+// 5. Тест: дырки живут только в структуре острова (contour + holes, как выдают evenodd-разрешение
+// и маски). Отдельные полигоны - отдельные полигоны: вложенный контур сам по себе дырку не режет.
 TEST_F(GeometryEngineTest, UnionEvenOddHolePreservation)
 {
-    /*
-       Создаем два контура:
-       1. Внешний квадрат (CCW): (0,0) -> (10,0) -> (10,10) -> (0,10) [Area = 100]
-       2. Внутренний квадрат (CW - против часовой для создания дырки в EvenOdd):
-          (2,2) -> (8,2) -> (8,8) -> (2,8) [Area = 36]
-    */
     const Loops outer_loop = createLoop({{0, 0}, {10, 0}, {10, 10}, {0, 10}}); // CCW
     const Loops inner_loop =
-      createLoop({{2, 8}, {8, 8}, {8, 2}, {2, 2}}); // CW (разворот для теста)
+      createLoop({{2, 8}, {8, 8}, {8, 2}, {2, 2}}); // CW (обход дырки в структуре острова)
 
-    // Мы передаем их как два отдельных объекта в списке Union
-    const std::vector<Loops> shapes = {outer_loop, inner_loop};
-
-    // Выполняем Union с нашим новым WindingRule (EvenOdd)
-    const auto result = geometry_engine::unionShapes(shapes);
+    // Дырка как ring[1] одного острова (контракт evenodd/mask): сохраняется юнионом.
+    Loops island_with_hole = outer_loop;
+    island_with_hole.push_back(inner_loop.front());
+    const auto result = geometry_engine::unionShapes({island_with_hole});
     ASSERT_EQ(result.size(), 1u);
-    /*
-       Ожидаемый результат:
-       1. Количество контуров в результате должно быть равно 2 (внешний + дырка).
-       2. Площадь должна быть разностью площадей (100 - 36 = 64),
-          так как EvenOdd интерпретирует внутренний контур как отверстие.
-    */
-
-    // Проверка количества контуров
     EXPECT_EQ(result.front().size(), 2u)
-      << "Union with EvenOdd should result in exactly two loops (outer and hole).";
+      << "An island's hole ring must survive the union (outer and hole).";
+    EXPECT_NEAR(calculateTotalLoopsArea(result.front()), 64.0, 1e-5);
 
-    // Проверка площади
-    const double totalArea = calculateTotalLoopsArea(result.front());
-    EXPECT_NEAR(totalArea, 64.0, 1e-5);
+    // Те же кольца как ДВА отдельных полигона: отдельный полигон дырку не режет - внутренний
+    // поглощается внешним (юнион тел), площадь остается полной.
+    const auto separate = geometry_engine::unionShapes({outer_loop, inner_loop});
+    ASSERT_EQ(separate.size(), 1u);
+    EXPECT_EQ(separate.front().size(), 1u)
+      << "Separated polygons must never produce a hole regardless of winding.";
+    EXPECT_NEAR(calculateTotalLoopsArea(separate.front()), 100.0, 1e-5);
 }
 
 // 6. Тест: Проверка того, что Union не "схлопывает" несвязанные объекты в один контур (Islands)

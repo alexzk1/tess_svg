@@ -8,6 +8,7 @@
 #include "callbacks.h"
 #include "murmur.hpp"
 #include "tess_svg/GlDefs.h"
+#include "util_helpers.h"
 
 #include <GL/gl.h>
 #include <GL/glu.h>
@@ -42,20 +43,6 @@ double dist2(const GlVertex &a, const GlVertex &b)
     const double dx = a.x() - b.x();
     const double dy = a.y() - b.y();
     return dx * dx + dy * dy;
-}
-
-/// @brief Signed area of a closed ring (shoelace / Green's theorem). Positive for CCW rings.
-double signedRingArea(const Polyline &ring)
-{
-    double area = 0.0;
-    const std::size_t n = ring.size();
-    for (std::size_t i = 0; i < n; ++i)
-    {
-        const auto &p1 = ring[i];
-        const auto &p2 = ring[(i + 1) % n];
-        area += p1.x() * p2.y() - p2.x() * p1.y();
-    }
-    return area / 2.0;
 }
 
 int orientation(const GlVertex &a, const GlVertex &b, const GlVertex &c)
@@ -846,17 +833,8 @@ void fixWindingOrderForPhysics(Polyline &points)
         return;
     }
 
-    double area = 0.0;
-    for (size_t i = 0; i < points.size(); ++i)
-    {
-        const auto &p1 = points[i];
-        const auto &p2 = points[(i + 1) % points.size()]; // Замыкаем на начало
-
-        // Формула площади: sum((x2 - x1) * (y2 + y1))
-        area += (static_cast<double>(p2.x()) - p1.x()) * (static_cast<double>(p2.y()) + p1.y());
-    }
-
-    if (area > 0)
+    // The physics contour must stay CCW: reverse clockwise input (signed area < 0).
+    if (signedRingArea(points) < 0.0)
     {
         std::reverse(points.begin(), points.end());
     }

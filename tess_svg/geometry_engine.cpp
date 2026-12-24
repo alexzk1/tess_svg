@@ -8,6 +8,7 @@
 #include <clipper2/clipper.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <functional>
 #include <iterator>
 #include <utility>
@@ -133,8 +134,32 @@ std::vector<Loops> unionShapes(const std::vector<Loops> &shapes)
         return {};
     }
 
-    // 1. Подготовка: Собираем все контуры в один массив для Clipper
-    const auto all_subjects = toPathsD(shapes);
+    // 1. Подготовка: каждый Loops - остров (внешний контур + дырки). Нормализуем обход колец:
+    // контур против часовой, дырки по часовой. Clipper Union (NonZero) суммирует обходы, поэтому
+    // кольцо с противоположным обходом внутри субъекта (например, кольцо, заново выданное из
+    // PolyTree в intersectWithMasks клиповым/масочным проходом) дало бы нулевой обход и фантомную
+    // дыру из обычной красящей фигуры. С канонической ориентацией юнион - истинный юнион тел, а
+    // дыры выживают только там, где их задаёт структура острова (топология evenodd / mask).
+    std::vector<Loops> normalized = shapes;
+    for (auto &island : normalized)
+    {
+        for (std::size_t i = 0; i < island.size(); ++i)
+        {
+            const double area = signedRingArea(island[i]);
+            if (area == 0.0)
+            {
+                continue; // Degenerate ring: winding is undefined, nothing to normalize.
+            }
+            const bool wantCounterClockwise = (i == 0);
+            if ((area > 0.0) != wantCounterClockwise)
+            {
+                std::reverse(island[i].begin(), island[i].end());
+            }
+        }
+    }
+
+    // 2. Собираем все контуры в один массив для Clipper
+    const auto all_subjects = toPathsD(normalized);
     // 2. Инициализация Clipper и выполнение Union
     Clipper2Lib::ClipperD clipper(kPrecision);
     clipper.AddSubject(all_subjects); // Используем AddSubject, чтобы сработал внутренний Scale

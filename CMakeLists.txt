@@ -41,7 +41,7 @@ endif()
 file(GLOB_RECURSE SOURCES_NO_MAIN CONFIGURE_DEPENDS tess_svg/*.h tess_svg/*.hpp
      tess_svg/*.cpp)
 
-set(SOURCES main.cpp ${SOURCES_NO_MAIN})
+set(SOURCES main.cpp ${SOURCES_NO_MAIN} tess_svg/murmur.hpp)
 add_executable(${PROJECT_NAME} ${SOURCES})
 
 target_include_directories(

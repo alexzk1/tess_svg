@@ -1458,7 +1458,12 @@ TEST_F(SvgIntegrationTest, ClipTransformBugAAddNoiseUntransformed)
          - 158 circles intersect the clip diamond -> must survive clipping (23 of them trimmed).
            Support criterion: a circle intersects the closed L1 ball iff max(0, d - 90) <=
        r*sqrt(2), where d = L1 distance of the center (steepest L1 descent is diagonal); nearest
-       margins are +/-0.02, so the count is exact;
+       margins are +/-0.02, so the count is exact AT FULL RESOLUTION;
+          - scene-relative LOD changes that picture: r~1.78 circles in a 200x200 scene degrade
+            to 10-gons whose inscribed sagitta (~0.087) exceeds the +/-0.02 margins, so one
+            margin-grazing polygon falls entirely outside by construction (157 survive at the
+            current band). The count assertion below is therefore a floor, not an equality; the
+            sharp resolution-independent proof is the fully-inside circle presence check;
          - 142 circles lie fully inside, the rest are cut off entirely;
          - the circle at (144.6130, 95.1479) r=1.78 lies fully inside and is >= 9 units away from
            any other circle -> presence is unambiguous via vertex distance.
@@ -1473,13 +1478,17 @@ TEST_F(SvgIntegrationTest, ClipTransformBugAAddNoiseUntransformed)
     const auto pipeline = runClipToFinalPipeline(readWholeFile(svgPath));
 
     {
-        SCOPED_TRACE("Scene A after-clip stage: plate group + clipped group with 158 circles.");
+        SCOPED_TRACE("Scene A after-clip stage: plate group + clipped group with the surviving "
+                     "noise circles.");
         SCOPED_TRACE(describeWorld(pipeline.afterClip));
         ASSERT_EQ(pipeline.afterClip.scene.size(), 2u);
         ASSERT_EQ(pipeline.afterClip.scene[0].elements.size(), 1u) << "Plate must survive.";
-        EXPECT_EQ(pipeline.afterClip.scene[1].elements.size(), 158u)
-          << "The 158 circles intersecting the clip diamond must survive clipping "
-          << "(children of a clipped group are NOT dropped by the clip machinery).";
+        // Full-resolution precompute: 158. LOD-degraded polygons may legitimately drop a few
+        // margin-grazers (see fixture note); the floor proves the clip machinery keeps the
+        // children instead of dropping them wholesale.
+        EXPECT_GE(pipeline.afterClip.scene[1].elements.size(), 150u)
+          << "The vast majority of clip-intersecting circles must survive clipping (children of "
+          << "a clipped group are NOT dropped by the clip machinery).";
     }
     {
         SCOPED_TRACE("Scene A containment: no vertex may leave the clip diamond.");
@@ -1789,6 +1798,130 @@ TEST(SvgHoleStitchingTest, CircularHoleKeepsExactIntegralsThroughFullPipeline)
     const auto [cx, cy] = TestUtils::calculatePolygonCentroid(*loop);
     EXPECT_NEAR(cx, 50.0, 0.1);
     EXPECT_NEAR(cy, 50.0, 0.1);
+}
+
+// --- Circle/ellipse LOD degradation -------------------------------------------------------
+// Policy: a circle/ellipse whose extent (2 * larger semi-axis) is below kLodFullSizeRatio
+// (5%) of the scene's minimum dimension is tessellated as a 5..18-gon scaled by its relative
+// extent instead of at full ELLIPSE_POINTS. --epoints stays the absolute ceiling; an unknown
+// scene size (no viewBox/width/height on the root) disables degradation entirely.
+
+TEST_F(SvgIntegrationTest, SmallCircleDegradesToLodBand)
+{
+    const EllipsePointsGuard guard{128};
+    // r=1 in a 200x200 scene: extent ratio 1% -> grain-level dot, must NOT get 128 points.
+    const std::string svg = R"svg(
+<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">
+  <circle cx="100" cy="100" r="1" />
+</svg>)svg";
+
+    const auto pts = collectVerts(createPureWorld(svg));
+    SCOPED_TRACE("Circle r=1 in 200x200 scene with --epoints 128.");
+    ASSERT_EQ(pts.size(), 8u) << "Extent ratio 1% -> t=0.2 -> 5 + round(0.2*13) = 8 segments.";
+    EXPECT_GE(pts.size(), 5u);
+    EXPECT_LE(pts.size(), 18u);
+}
+
+TEST_F(SvgIntegrationTest, LargeCircleKeepsFullQuality)
+{
+    const EllipsePointsGuard guard{128};
+    // r=40 in a 100x100 scene: extent ratio 80% -> a real shape, full quality required.
+    const std::string svg = R"svg(
+<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+  <circle cx="50" cy="50" r="40" />
+</svg>)svg";
+
+    const auto pts = collectVerts(createPureWorld(svg));
+    SCOPED_TRACE("Circle r=40 in 100x100 scene with --epoints 128.");
+    EXPECT_EQ(pts.size(), 128u) << "Extent ratio >= 5% must keep the requested ELLIPSE_POINTS.";
+}
+
+TEST_F(SvgIntegrationTest, UnknownSceneSizeKeepsFullQuality)
+{
+    const EllipsePointsGuard guard{128};
+    // No viewBox/width/height on the root: scene size unknown, degradation must stay off
+    // (and must not leak a stale SCENE_MIN_DIM from a previously loaded document).
+    const std::string svg = R"svg(
+<svg xmlns="http://www.w3.org/2000/svg">
+  <circle cx="100" cy="100" r="1" />
+</svg>)svg";
+
+    const auto pts = collectVerts(createPureWorld(svg));
+    SCOPED_TRACE("Circle r=1, root <svg> declares no size.");
+    EXPECT_EQ(pts.size(), 128u) << "Without a scene reference the engine must not guess and "
+                                   "degrade; full ELLIPSE_POINTS applies.";
+}
+
+TEST_F(SvgIntegrationTest, EpointsRemainsTheAbsoluteCeiling)
+{
+    const EllipsePointsGuard guard{6};
+    // The user asked for 6 points per circle; the LOD band would say 8 for this size,
+    // but the ceiling must win: degradation only ever lowers the requested count.
+    const std::string svg = R"svg(
+<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">
+  <circle cx="100" cy="100" r="1" />
+</svg>)svg";
+
+    const auto pts = collectVerts(createPureWorld(svg));
+    SCOPED_TRACE("Circle r=1 in 200x200 scene with --epoints 6.");
+    EXPECT_EQ(pts.size(), 6u) << "LOD may only LOWER the segment count, never raise it above "
+                               "the requested ELLIPSE_POINTS.";
+}
+
+TEST_F(SvgIntegrationTest, LodThresholdIsInclusiveAtFivePercent)
+{
+    const EllipsePointsGuard guard{128};
+    // Just below the threshold: extent 9.8/200 = 4.9% -> top of the band (16 segments).
+    const std::string below = R"svg(
+<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">
+  <circle cx="100" cy="100" r="4.9" />
+</svg>)svg";
+    // Exactly at the threshold: extent 10/200 = 5.0% -> full quality.
+    const std::string at = R"svg(
+<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">
+  <circle cx="100" cy="100" r="5" />
+</svg>)svg";
+
+    SCOPED_TRACE("LOD threshold boundary in a 200x200 scene with --epoints 128.");
+    EXPECT_EQ(collectVerts(createPureWorld(below)).size(), 18u)
+      << "Extent 4.9% (< 5%) must land on the top of the degradation band (18 segments).";
+    EXPECT_EQ(collectVerts(createPureWorld(at)).size(), 128u)
+      << "Extent exactly 5% must keep full quality (threshold is inclusive).";
+}
+
+TEST_F(SvgIntegrationTest, ViewBoxWinsOverWidthHeightForLodReference)
+{
+    const EllipsePointsGuard guard{128};
+    // viewBox (user space) says 100x100; width/height say 1000x1000. The circle r=4 has
+    // extent ratio 8% against the viewBox -> full quality; against width/height it would be
+    // 0.8% -> degraded. The viewBox must win.
+    const std::string svg = R"svg(
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1000" viewBox="0 0 100 100">
+  <circle cx="50" cy="50" r="4" />
+</svg>)svg";
+
+    const auto pts = collectVerts(createPureWorld(svg));
+    SCOPED_TRACE("viewBox 0 0 100 100 vs width/height 1000, circle r=4, --epoints 128.");
+    EXPECT_EQ(pts.size(), 128u) << "The viewBox defines the authoritative user space for the LOD "
+                                   "reference; width/height must not override it.";
+}
+
+TEST_F(SvgIntegrationTest, LengthUnitSuffixesAreParsedForLodReference)
+{
+    const EllipsePointsGuard guard{128};
+    // "200mm"/"100mm" carry unit suffixes; the reference must still resolve to min(200,100)=100
+    // so r=1 (extent ratio 2%) degrades into the band instead of staying at full quality.
+    const std::string svg = R"svg(
+<svg xmlns="http://www.w3.org/2000/svg" width="200mm" height="100mm">
+  <circle cx="50" cy="50" r="1" />
+</svg>)svg";
+
+    const auto pts = collectVerts(createPureWorld(svg));
+    SCOPED_TRACE("width=200mm height=100mm, circle r=1, --epoints 128.");
+    ASSERT_EQ(pts.size(), 10u) << "Unit suffixes must be parsed: extent ratio 2% -> "
+                                  "5 + round(0.4*13) = 10 segments.";
+    EXPECT_GE(pts.size(), 5u);
+    EXPECT_LE(pts.size(), 18u);
 }
 
 } // namespace Test

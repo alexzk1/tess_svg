@@ -29,6 +29,8 @@
 #include <variant>
 #include <vector>
 
+extern float SCENE_MIN_DIM;
+
 namespace {
 
 constexpr auto kDefsRecursionZero = std::numeric_limits<std::size_t>::max() / 2;
@@ -626,6 +628,66 @@ SvgGroup clipGroupElements(const taRegistry &clips, const SvgGroup &original_gro
 
 } // namespace
 
+namespace {
+
+/// @brief Parses an SVG length attribute ("100", "100px", "100mm") into a positive number of
+/// user units. Percentage values are viewport-relative and cannot be resolved from the root
+/// tag alone, so they are rejected. Trailing unit suffixes are ignored.
+std::optional<float> parseLengthAttribute(const char *raw)
+{
+    if (raw == nullptr || *raw == '\0')
+    {
+        return std::nullopt;
+    }
+    std::istringstream ss(raw);
+    float value = 0.0f;
+    ss >> value;
+    if (ss.fail() || !(value > 0.0f))
+    {
+        return std::nullopt;
+    }
+    if (ss.peek() == '%')
+    {
+        return std::nullopt;
+    }
+    return value;
+}
+
+/// @brief Minimum scene dimension (user units) used as the reference for circle/ellipse LOD.
+/// The viewBox wins (it defines the authoritative user space); width/height attributes are
+/// the fallback. Returns 0 when the root declares no usable size - LOD then stays off.
+float sceneMinDimFromRoot(const pugi::xml_node &root)
+{
+    if (const char *viewBoxRaw = root.attribute("viewBox").value();
+        viewBoxRaw != nullptr && *viewBoxRaw != '\0')
+    {
+        std::istringstream ss(viewBoxRaw);
+        float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f;
+        if (ss >> x >> y >> w >> h && w > 0.0f && h > 0.0f)
+        {
+            return std::min(w, h);
+        }
+    }
+
+    const std::optional<float> w = parseLengthAttribute(root.attribute("width").value());
+    const std::optional<float> h = parseLengthAttribute(root.attribute("height").value());
+    if (w.has_value() && h.has_value())
+    {
+        return std::min(*w, *h);
+    }
+    if (w.has_value())
+    {
+        return *w;
+    }
+    if (h.has_value())
+    {
+        return *h;
+    }
+    return 0.0f;
+}
+
+} // namespace
+
 SvgWorld loadSvgWorld(std::istream &src, bool clipByViewBox)
 {
     SvgWorld world;
@@ -643,6 +705,10 @@ SvgWorld loadSvgWorld(std::istream &src, bool clipByViewBox)
     {
         throw xmlerror("Svg file must have root tag <svg>.");
     }
+
+    // LOD reference for circle/ellipse degradation. Reset per document so a previously
+    // loaded scene never leaks into this one; 0 disables degradation.
+    SCENE_MIN_DIM = sceneMinDimFromRoot(doc.first_child());
 
     // Set the field before recursion, as it may use viewBox.
     if (clipByViewBox)

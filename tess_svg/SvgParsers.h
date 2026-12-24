@@ -19,6 +19,12 @@ using ShapeParser = std::function<Loops(const pugi::xml_node & /*nodeToParse*/,
 
 /// @brief Parsers of the SVG elements.
 namespace SvgParsers {
+/// @brief Minimum segment count for rasterizing a circle/ellipse.
+/// Fewer segments cannot enclose a meaningful area (3 is a triangle, 4 a quad), and a
+/// sub-3 ring is degenerate geometry that Clipper silently drops. Enforced at the CLI
+/// boundary (--epoints) and used as the lower bound of the scene-relative LOD band.
+inline constexpr int kMinEllipsePoints = 5;
+
 /// @brief Parse `path` @p node using @p parentTransform (if any).
 /// @return Loops which is source data for tesselator.
 /// @throws If node does not match expected type.

@@ -23,6 +23,7 @@
 
 extern float BEIZER_FLATNESS;
 extern std::size_t ELLIPSE_POINTS;
+extern float SCENE_MIN_DIM;
 
 namespace {
 void throwIfWrongTag(const std::string &expected, const pugi::xml_node &node)
@@ -34,6 +35,40 @@ void throwIfWrongTag(const std::string &expected, const pugi::xml_node &node)
     }
 }
 
+// --- Circle/ellipse LOD ---------------------------------------------------------------
+// A circle whose extent is tiny compared to the scene (noise grain, texture dots) does not
+// need full ELLIPSE_POINTS resolution: its chord error stays far below one pixel long before
+// that. Degrade such shapes into the [kMinEllipsePoints, kLodMaxSegments] band instead of
+// tessellating them at full quality. Shapes at or above kLodFullSizeRatio keep the requested
+// ELLIPSE_POINTS, which stays the absolute ceiling: degradation only ever lowers it. Values
+// below kMinEllipsePoints are rejected at the CLI boundary, so no silent floor is needed here.
+constexpr float kLodFullSizeRatio = 0.05f; // 5% of the scene's minimum dimension
+constexpr int kLodMaxSegments = 18;
+
+/// @brief Segment count for one ellipse: full quality unless the shape is small relative
+/// to the scene, in which case a kMinEllipsePoints..kLodMaxSegments-gon scaled by its extent.
+int ellipseSegmentCount(float rx, float ry)
+{
+    const int base = static_cast<int>(std::max(static_cast<size_t>(1), ELLIPSE_POINTS));
+    if (SCENE_MIN_DIM <= 0.0f)
+    {
+        return base; // Scene size unknown: never degrade on a guess.
+    }
+
+    // Extent uses the LARGER semi-axis: a thin sliver is still visually prominent along its
+    // length and must not be degraded just because it is narrow.
+    const float relativeExtent = (2.0f * std::max(rx, ry)) / SCENE_MIN_DIM;
+    if (relativeExtent >= kLodFullSizeRatio)
+    {
+        return base;
+    }
+
+    const float t = relativeExtent / kLodFullSizeRatio; // [0, 1)
+    const int degraded = SvgParsers::kMinEllipsePoints
+      + static_cast<int>(std::lround(t * (kLodMaxSegments - SvgParsers::kMinEllipsePoints)));
+    return std::min(degraded, base);
+}
+
 void generateEllipsePoints(Polyline &pts, float cx, float cy, float rx, float ry)
 {
     if (rx <= 0 || ry <= 0)
@@ -41,7 +76,7 @@ void generateEllipsePoints(Polyline &pts, float cx, float cy, float rx, float ry
         return;
     }
 
-    const int segments = static_cast<int>(std::max(static_cast<size_t>(1), ELLIPSE_POINTS));
+    const int segments = ellipseSegmentCount(rx, ry);
     for (int i = 0; i < segments; ++i)
     {
         const double theta = 2.0 * std::numbers::pi * i / segments;

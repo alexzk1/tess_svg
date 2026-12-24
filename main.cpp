@@ -1,4 +1,5 @@
 #include "tess_svg/SvgProcessor.h"
+#include "tess_svg/SvgParsers.h"
 #include "tess_svg/idumper.h"
 #include "tess_svg/processing_data.hpp"
 
@@ -48,7 +49,8 @@ int main(const int ac, const char *const *av)
              "how many pixels rasterized beizer curve can differ from actual one.")
 
               ("epoints", value<int>()->default_value(1024),
-               "amount of points on ellipse to use on rasterize")
+               "amount of points on ellipse to use on rasterize "
+               "(minimum 5: fewer segments cannot enclose an area)")
 
           // should be same options as below in map keys
           ("json,J", "output as JSON (packed)")
@@ -70,11 +72,31 @@ int main(const int ac, const char *const *av)
             store(parse_command_line(ac, av, generic), vm);
             notify(vm);
             BEIZER_FLATNESS = vm["bflatness"].as<float>();
-            ELLIPSE_POINTS = vm["epoints"].as<int>();
         }
         catch (...)
         {
             error_opts = true;
+        }
+
+        // --epoints is validated outside the catch-all above so the rejection reason
+        // reaches stderr instead of being swallowed into a generic help dump. A ring with
+        // fewer than kMinEllipsePoints segments cannot enclose an area (3 is a triangle),
+        // and negative values would wrap around when assigned to the size_t global.
+        if (!error_opts)
+        {
+            const int epoints = vm["epoints"].as<int>();
+            if (epoints < SvgParsers::kMinEllipsePoints)
+            {
+                std::cerr << std::format("--epoints must be >= {} (a ring with fewer segments "
+                                         "cannot enclose an area).",
+                                         SvgParsers::kMinEllipsePoints)
+                          << std::endl;
+                error_opts = true;
+            }
+            else
+            {
+                ELLIPSE_POINTS = static_cast<std::size_t>(epoints);
+            }
         }
 
         if (vm.count("help") || error_opts)

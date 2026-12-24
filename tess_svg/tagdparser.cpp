@@ -26,6 +26,11 @@
 float BEIZER_FLATNESS = 0.5f;
 std::size_t ELLIPSE_POINTS = 1024;
 
+// Minimum scene dimension (user units) used as the reference for circle/ellipse LOD
+// degradation. Set per document by loadSvgWorld() from the root <svg> viewBox / width /
+// height; 0 means "scene size unknown", which disables degradation entirely.
+float SCENE_MIN_DIM = 0.0f;
+
 namespace {
 
 // Return angle between x axis and point knowing given center.

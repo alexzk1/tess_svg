@@ -9,6 +9,11 @@
 #include "tess_svg/GlDefs.h"
 #include "util_helpers.h"
 
+#ifdef _GNU_SOURCE
+    //::sincos include
+    #include <math.h> //NOLINT
+#endif
+
 #include <pugixml.hpp>
 
 #include <algorithm>
@@ -64,7 +69,8 @@ int ellipseSegmentCount(float rx, float ry)
     }
 
     const float t = relativeExtent / kLodFullSizeRatio; // [0, 1)
-    const int degraded = SvgParsers::kMinEllipsePoints
+    const int degraded =
+      SvgParsers::kMinEllipsePoints
       + static_cast<int>(std::lround(t * (kLodMaxSegments - SvgParsers::kMinEllipsePoints)));
     return std::min(degraded, base);
 }
@@ -80,7 +86,13 @@ void generateEllipsePoints(Polyline &pts, float cx, float cy, float rx, float ry
     for (int i = 0; i < segments; ++i)
     {
         const double theta = 2.0 * std::numbers::pi * i / segments;
+#ifdef _GNU_SOURCE
+        double sn = 0.0, cs = 0.0;
+        ::sincos(theta, &sn, &cs);
+        pts.emplace_back(cx + rx * cs, cy + ry * sn);
+#else
         pts.emplace_back(cx + rx * std::cos(theta), cy + ry * std::sin(theta));
+#endif
     }
 }
 

@@ -146,6 +146,16 @@ add_test(NAME IntegrationTest_Zeppelin_Simple_Objects
          COMMAND bash ${TEST_SCRIPT} $<TARGET_FILE:${PROJECT_NAME}>
                  ${INPUT_SVG} ${EXPECTED_JSON})
 
+# IntegrationTest_LodStress: a plate with 13 mask-punched holes of varying size (r=2..20 on a
+# 400x400 scene) plus 10 grain dots outside it. Pins the scene-relative LOD band end to end:
+# small holes and dots stay at their degraded segment counts regardless of --epoints, the r=20
+# hole (extent >= 5%) follows the requested density, and every real hole survives the mask.
+set(INPUT_SVG "${CMAKE_CURRENT_SOURCE_DIR}/test_data/lod_stress.svg")
+set(EXPECTED_JSON "${CMAKE_CURRENT_SOURCE_DIR}/test_data/lod_stress.json")
+add_test(NAME IntegrationTest_LodStress
+         COMMAND bash ${TEST_SCRIPT} $<TARGET_FILE:${PROJECT_NAME}>
+                 ${INPUT_SVG} ${EXPECTED_JSON})
+
 set(INPUT_SVG "${CMAKE_CURRENT_SOURCE_DIR}/test_data/clipping.svg")
 set(EXPECTED_JSON "${CMAKE_CURRENT_SOURCE_DIR}/test_data/clipping.json")
 add_test(NAME IntegrationTest_Clipping

@@ -7,5 +7,6 @@
 ../build/Desktop-Debug/tess_svg -i F.svg -J --epoints 128 --bflatness 0.5 -o F.json
 ../build/Desktop-Debug/tess_svg -i bezier.svg -J --epoints 128 --bflatness 0.5 -o bezier.json
 ../build/Desktop-Debug/tess_svg -i clipping.svg -J --epoints 128 --bflatness 0.5 -o clipping.json
+../build/Desktop-Debug/tess_svg -i lod_stress.svg -J --epoints 128 --bflatness 0.5 -o lod_stress.json
 
 python3 verify_diff.py zeppelin_expected.json zeppelin_expected_noclip.json

@@ -349,8 +349,8 @@ TEST_F(GeometryEngineTest, MaskRegionSingleWhitePaint)
 TEST_F(GeometryEngineTest, MaskRegionBlackCutPunchesHole)
 {
     const std::vector<geometry_engine::MaskPaint> paints = {
-      {createLoop({{0, 0}, {10, 0}, {10, 10}, {0, 10}}), true},  // white square, area 100
-      {createLoop({{2, 2}, {8, 2}, {8, 8}, {2, 8}}), false}};    // black square cut, area 36
+      {createLoop({{0, 0}, {10, 0}, {10, 10}, {0, 10}}), true}, // white square, area 100
+      {createLoop({{2, 2}, {8, 2}, {8, 8}, {2, 8}}), false}};   // black square cut, area 36
 
     const auto region = geometry_engine::buildMaskRegion(paints);
     ASSERT_EQ(region.size(), 1u);

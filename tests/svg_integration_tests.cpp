@@ -1865,7 +1865,7 @@ TEST_F(SvgIntegrationTest, EpointsRemainsTheAbsoluteCeiling)
     const auto pts = collectVerts(createPureWorld(svg));
     SCOPED_TRACE("Circle r=1 in 200x200 scene with --epoints 6.");
     EXPECT_EQ(pts.size(), 6u) << "LOD may only LOWER the segment count, never raise it above "
-                               "the requested ELLIPSE_POINTS.";
+                                 "the requested ELLIPSE_POINTS.";
 }
 
 TEST_F(SvgIntegrationTest, LodThresholdIsInclusiveAtFivePercent)
@@ -1922,6 +1922,94 @@ TEST_F(SvgIntegrationTest, LengthUnitSuffixesAreParsedForLodReference)
                                   "5 + round(0.4*13) = 10 segments.";
     EXPECT_GE(pts.size(), 5u);
     EXPECT_LE(pts.size(), 18u);
+}
+
+// --- fill="none" paint policy (issue/fill_none) -----------------------------------------------
+// A shape whose own `fill` is "none" paints no fill: in renderable scene space it must produce
+// NO geometry at all (solidifying it would add mass and shift the CoM downstream). Strokes are
+// out of scope for this fill-geometry compiler, so stroke-only shapes are dropped entirely.
+// <defs>/<clipPath>/<mask> content is exempt: clip paths use raw geometry regardless of paint.
+
+TEST_F(SvgIntegrationTest, NoneFillCircleProducesNoGeometry)
+{
+    // Minimal repro from the issue: a no-paint circle used to compile to a solid disc identical
+    // to the default-fill control (n=128, area=314 at --epoints 128).
+    const std::string svg = R"svg(
+<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+  <circle cx="50" cy="50" r="10" fill="none"/>
+</svg>)svg";
+
+    const auto world = createPureWorld(svg);
+    SCOPED_TRACE("fill='none' circle, no stroke.");
+    EXPECT_TRUE(world.scene.empty()) << "A fill='none' shape must not create any scene group.";
+    EXPECT_NEAR(calculateTotalWorldArea(world), 0.0, 1e-9);
+}
+
+TEST_F(SvgIntegrationTest, NoneFillStrokeOnlyPathProducesNoGeometry)
+{
+    // The stroke is decorative ink this compiler cannot represent; dropping the shape entirely
+    // is the specified behavior (a thin stroke ring would be an approximation, not a fill).
+    const std::string svg = R"svg(
+<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+  <path d="M 10 90 C 10 10 90 90 90 10" fill="none" stroke="black" stroke-width="2"/>
+</svg>)svg";
+
+    const auto world = createPureWorld(svg);
+    SCOPED_TRACE("Stroke-only open path with fill='none' (bezier.svg shape, filled variant kept "
+                 "as the flattening fixture).");
+    EXPECT_TRUE(world.scene.empty());
+    EXPECT_NEAR(calculateTotalWorldArea(world), 0.0, 1e-9);
+}
+
+TEST_F(SvgIntegrationTest, InlineStyleNoneFillFollowsCssCascade)
+{
+    // `style` declarations override presentation attributes (same cascade as mask paint
+    // resolution): style="fill:none" beats fill="black", and style="fill:black" beats
+    // fill="none".
+    const std::string styleWinsNone = R"svg(
+<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+  <circle cx="50" cy="50" r="10" fill="black" style="fill:none"/>
+</svg>)svg";
+    const std::string styleWinsSolid = R"svg(
+<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+  <circle cx="50" cy="50" r="10" fill="none" style="fill:black"/>
+</svg>)svg";
+
+    SCOPED_TRACE("style='fill:none' over fill='black'.");
+    EXPECT_TRUE(createPureWorld(styleWinsNone).scene.empty())
+      << "The inline style declares fill:none - the shape paints nothing.";
+
+    SCOPED_TRACE("style='fill:black' over fill='none'.");
+    const auto world = createPureWorld(styleWinsSolid);
+    EXPECT_NEAR(calculateTotalWorldArea(world), std::numbers::pi_v<double> * 100.0, 1.0)
+      << "The inline style declares a real paint - the shape is solid (r=10 disc).";
+}
+
+TEST_F(SvgIntegrationTest, ClipPathChildWithNoneFillStillProvidesGeometry)
+{
+    // Clip paths use the RAW geometry of their children regardless of paint (SVG 1.1: fill and
+    // stroke have no effect on clipPath children). The fill="none" drop policy must stay
+    // confined to renderable scene space, or this clip would silently become identity.
+    const std::string svg = R"svg(
+<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+  <defs>
+    <clipPath id="half">
+      <rect x="0" y="0" width="50" height="100" fill="none"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#half)">
+    <rect x="0" y="0" width="100" height="100"/>
+  </g>
+</svg>)svg";
+
+    std::stringstream ss(svg);
+    const auto world = SvgWorldTransformers()
+                         .addTransformer(&clipByDefsTransformer)
+                         .buildSurroundingPolygons(loadSvgWorld(ss));
+    SCOPED_TRACE("clipPath child rect has fill='none'; it must still clip by its geometry.");
+    EXPECT_NEAR(calculateTotalWorldArea(world), 5000.0, 1e-6)
+      << "The subject must be clipped to the left half (50x100). An empty clip region would "
+      << "flow into intersectWithMasks as identity and leave the full 100x100 rect.";
 }
 
 } // namespace Test

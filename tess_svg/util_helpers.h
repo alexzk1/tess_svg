@@ -19,7 +19,7 @@ inline double signedRingArea(const Polyline &ring)
         const auto &a = ring[i];
         const auto &b = ring[(i + 1) % n];
         sum += static_cast<double>(a.x()) * static_cast<double>(b.y())
-             - static_cast<double>(b.x()) * static_cast<double>(a.y());
+               - static_cast<double>(b.x()) * static_cast<double>(a.y());
     }
     return sum * 0.5;
 }

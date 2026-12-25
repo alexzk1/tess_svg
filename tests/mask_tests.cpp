@@ -425,4 +425,54 @@ TEST_F(MaskIntegrationTest, MultiShapeClipPathClipsByUnion)
     EXPECT_NEAR(totalEntityArea(world), 7500.0, 1e-6);
 }
 
+// --- fill="none" paint policy (issue/fill_none) -----------------------------------------------
+
+// Regression: a stroke-only rim circle (fill="none") drawn over a mask-punched hole used to be
+// solidified and plug the hole - the plate gained mass exactly where the void should be, and
+// every downstream mass/CoM integral shifted. fill="none" shapes paint nothing and are dropped
+// entirely, so the hole stays open.
+TEST_F(MaskIntegrationTest, NoneFillRimCircleDoesNotPlugMaskHole)
+{
+    const std::string svg = R"svg(
+<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+  <defs>
+    <mask id="hole">
+      <rect x="0" y="0" width="100" height="100" fill="white"/>
+      <circle cx="50" cy="50" r="20" fill="black"/>
+    </mask>
+  </defs>
+  <rect x="0" y="0" width="100" height="100" mask="url(#hole)"/>
+  <circle cx="50" cy="50" r="19" fill="none" stroke="#4a5664" stroke-width="1.2"/>
+</svg>)svg";
+
+    const auto world = runMaskPipeline(svg);
+    SCOPED_TRACE("r=19 stroke-only rim circle concentric with the r=20 mask hole.");
+    // Plate minus the full r=20 hole. A solidified rim would union into the plate and shrink
+    // the effective void to r=19, raising the area by pi*(20^2 - 19^2) ~ 123 - far outside
+    // the tolerance below.
+    const double exactArea = 100.0 * 100.0 - std::numbers::pi_v<double> * 20.0 * 20.0;
+    EXPECT_NEAR(totalEntityArea(world), exactArea, 1.0);
+}
+
+// fill="none" inside a <mask> paints nothing either: it must not punch a hole (black would)
+// nor keep anything (white would). Pinned end to end here; collectMaskPaints resolves it.
+TEST_F(MaskIntegrationTest, NoneFillMaskChildPaintsNothing)
+{
+    const std::string svg = R"svg(
+<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+  <defs>
+    <mask id="noop">
+      <rect x="0" y="0" width="100" height="100" fill="white"/>
+      <circle cx="50" cy="50" r="20" fill="none"/>
+    </mask>
+  </defs>
+  <rect x="0" y="0" width="100" height="100" mask="url(#noop)"/>
+</svg>)svg";
+
+    const auto world = runMaskPipeline(svg);
+    SCOPED_TRACE("Mask contains a fill='none' circle where a cut would go.");
+    EXPECT_NEAR(totalEntityArea(world), 100.0 * 100.0, 1e-6)
+      << "The fill='none' mask child must paint nothing: no hole, full plate.";
+}
+
 } // namespace Test

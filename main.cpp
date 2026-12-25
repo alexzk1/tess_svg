@@ -1,5 +1,5 @@
-#include "tess_svg/SvgProcessor.h"
 #include "tess_svg/SvgParsers.h"
+#include "tess_svg/SvgProcessor.h"
 #include "tess_svg/idumper.h"
 #include "tess_svg/processing_data.hpp"
 

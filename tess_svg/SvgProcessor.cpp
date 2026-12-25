@@ -58,18 +58,12 @@ std::optional<std::string> getMaskPathId(const taObject &obj)
     return getUrlRefId(obj, "mask");
 }
 
-/// @brief Finds a `name:` declaration inside an inline `style="..."` attribute.
+/// @brief Finds a `name:` declaration inside a raw `style="..."` attribute value.
 /// @return Trimmed value of the LAST matching declaration (CSS cascade within the attribute),
-/// or std::nullopt when the attribute or the declaration is absent.
-std::optional<std::string> inlineStyleValue(const std::map<std::string, std::string> &attributes,
-                                            const std::string &name)
+/// or std::nullopt when the value is empty or the declaration is absent.
+std::optional<std::string> inlineStyleDeclaration(const std::string &styleAttr,
+                                                  const std::string &name)
 {
-    const auto it = attributes.find("style");
-    if (it == attributes.end())
-    {
-        return std::nullopt;
-    }
-
     static const auto trim = [](std::string s) {
         static const auto notSpace = [](unsigned char c) {
             return !std::isspace(c);
@@ -81,11 +75,11 @@ std::optional<std::string> inlineStyleValue(const std::map<std::string, std::str
 
     std::optional<std::string> found;
     std::size_t pos = 0;
-    while (pos < it->second.size())
+    while (pos < styleAttr.size())
     {
-        const auto semi = it->second.find(';', pos);
+        const auto semi = styleAttr.find(';', pos);
         const std::string declaration =
-          it->second.substr(pos, (semi == std::string::npos) ? std::string::npos : semi - pos);
+          styleAttr.substr(pos, (semi == std::string::npos) ? std::string::npos : semi - pos);
         const auto colon = declaration.find(':');
         if (colon != std::string::npos && toLower(trim(declaration.substr(0, colon))) == name)
         {
@@ -98,6 +92,37 @@ std::optional<std::string> inlineStyleValue(const std::map<std::string, std::str
         pos = semi + 1;
     }
     return found;
+}
+
+/// @brief Finds a `name:` declaration inside an element's `style` attribute map entry.
+/// @return Trimmed value of the LAST matching declaration (CSS cascade within the attribute),
+/// or std::nullopt when the attribute or the declaration is absent.
+std::optional<std::string> inlineStyleValue(const std::map<std::string, std::string> &attributes,
+                                            const std::string &name)
+{
+    const auto it = attributes.find("style");
+    if (it == attributes.end())
+    {
+        return std::nullopt;
+    }
+    return inlineStyleDeclaration(it->second, name);
+}
+
+/// @brief True when the element's own `fill` paints nothing (`fill="none"`), found in the inline
+/// style (which overrides the presentation attribute per CSS cascade) or in the attribute itself.
+/// Own attributes only: CSS inheritance from ancestors is not modelled, consistent with the mask
+/// paint resolution in collectMaskPaints.
+bool hasNoneFill(const pugi::xml_node &node)
+{
+    if (const char *style = node.attribute("style").value(); style != nullptr)
+    {
+        if (const auto styleFill = inlineStyleDeclaration(style, "fill"))
+        {
+            return svg_color::isNonePaint(*styleFill);
+        }
+    }
+    const char *fill = node.attribute("fill").value();
+    return fill != nullptr && svg_color::isNonePaint(fill);
 }
 
 /// @brief Accumulates the hard keep/cut paint operations of one <mask>, in document order.
@@ -212,6 +237,10 @@ struct RecursionParameters
     /// @brief Effective transform of a parsed leaf element (ancestors + own `transform`), set in
     /// the leaf branch of parseSvgWorld and copied into the created ParsedSvgElement.
     GlVertex::trans_matrix_t worldTransform = GlVertex::getIdentity();
+    /// @brief True for renderable scene content. False inside <defs>/<clipPath>/<mask>, where
+    /// `fill` is irrelevant: clip paths use raw shape geometry regardless of paint, and mask
+    /// paints resolve their own fill policy (collectMaskPaints).
+    bool sceneSpace = false;
 };
 
 // Вспомогательная функция для отсечения одного ребра против одной стороны границы (AABB Clipping)
@@ -319,6 +348,14 @@ void parseSvgWorld(SvgWorld &output, std::size_t recursionLevel, const pugi::xml
             throw std::runtime_error(
               "SVG is broken. Root object must be <svg> or <defs> or <clipPath>.");
         }
+        // fill="none" paints nothing: the shape has no filled area, so in renderable scene space
+        // it must not contribute geometry - solidifying it would add mass and shift the CoM
+        // downstream. Strokes are out of scope for this fill-geometry compiler, so stroke-only
+        // shapes are dropped entirely rather than approximated as thin rings.
+        if (params.sceneSpace && hasNoneFill(node))
+        {
+            return;
+        }
         params.singleNodeLoops = parser.parse(params.parentTrans);
         // Effective transform of this leaf: ancestors' transforms composed with the leaf's
         // own `transform` attribute. The shape parsers fold the own transform into geometry
@@ -338,8 +375,9 @@ void parseSvgWorld(SvgWorld &output, std::size_t recursionLevel, const pugi::xml
         const bool groupped = (parser.nodeName() == "g");
         const std::string parentId(node.attribute("id").as_string());
 
-        // Combined parents' transformation.
-        RecursionParameters childrenParams{params.parentTrans};
+        // Combined parents' transformation; the scene-space flag travels with the copy so nested
+        // groups keep dropping fill="none" leaves (defs/clipPath/mask branches reset it).
+        RecursionParameters childrenParams = params;
         updateTransform(node, childrenParams.parentTrans);
 
         if (groupped)
@@ -734,6 +772,9 @@ SvgWorld loadSvgWorld(std::istream &src, bool clipByViewBox)
         }
     }
     RecursionParameters initialParams{};
+    // The root <svg> and everything below it is renderable scene content; the defs/clipPath/mask
+    // branches recurse with a fresh RecursionParameters, which resets the flag for their contents.
+    initialParams.sceneSpace = true;
     parseSvgWorld(world, 0u, doc.first_child(), initialParams);
 
     return world;

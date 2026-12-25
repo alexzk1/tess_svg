@@ -227,10 +227,10 @@ std::vector<Loops> buildMaskRegion(const std::vector<MaskPaint> &paints)
         {
             continue;
         }
-        region = paint.adds ? Clipper2Lib::Union(region, shape, Clipper2Lib::FillRule::NonZero,
-                                                 kPrecision)
-                            : Clipper2Lib::Difference(region, shape,
-                                                      Clipper2Lib::FillRule::NonZero, kPrecision);
+        region =
+          paint.adds
+            ? Clipper2Lib::Union(region, shape, Clipper2Lib::FillRule::NonZero, kPrecision)
+            : Clipper2Lib::Difference(region, shape, Clipper2Lib::FillRule::NonZero, kPrecision);
     }
 
     // Final cleanup into clean islands (outer ring + holes) via a PolyTree pass.
